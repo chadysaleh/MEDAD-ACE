@@ -4072,8 +4072,8 @@ def zone_display_history(zid: str) -> list:
 _vq = st.query_params.get("view")
 if "nav" not in st.session_state and _vq in _LOG_VIEWS:
     st.session_state["nav"] = _vq
-elif st.session_state.get("nav") not in (None, *_LOG_VIEWS):
-    st.session_state["nav"] = NAV_OVERVIEW  # a corrupted value would leave the radio with nothing selected
+elif "nav" in st.session_state and st.session_state["nav"] not in _LOG_VIEWS:
+    st.session_state["nav"] = NAV_OVERVIEW  # a corrupted value (None too) would leave the radio with nothing selected
 
 view, theme_choice = render_header(risk_status, sum(current_alert_states.values()), st.session_state.tick, tick_time,
                                    logo_b64)
