@@ -78,7 +78,10 @@ def valid_coords(lat, lon) -> bool:
 _DMS = re.compile(
     r"(\d+(?:\.\d+)?)\s*°\s*(?:(\d+(?:\.\d+)?)\s*['′’]\s*)?(?:(\d+(?:\.\d+)?)\s*[\"″”]\s*)?([NSEWnsew])"
 )
-_DEC = re.compile(r"([NSEWnsew])?\s*(-?\d+(?:\.\d+)?)\s*°?\s*([NSEWnsew])?")
+# A hemisphere letter binds to the number it touches: prefix form ("S25.2") first, so a
+# trailing letter can never swallow the next number's prefix ("S25.2 W55.3").
+_DEC = re.compile(r"([NSEWnsew])\s*(-?\d+(?:\.\d+)?)\s*°?|(-?\d+(?:\.\d+)?)\s*°?\s*([NSEWnsew])?(?![A-Za-z])")
+_LABEL = re.compile(r"\b(lat(?:itude)?|lon(?:g|gitude)?|lng)\b\s*[:=]?", re.I)
 
 
 def parse_coordinates(text: str) -> tuple[float, float]:
@@ -91,6 +94,8 @@ def parse_coordinates(text: str) -> tuple[float, float]:
     if not isinstance(text, str) or not text.strip():
         raise LiveFeedError("enter a coordinate pair, e.g. 25.2048, 55.2708")
     t = text.strip()[:120]
+    labels = [m.group(1).lower()[:3] for m in _LABEL.finditer(t)]  # "lat"/"lon"/"lng"
+    t = _LABEL.sub(" ", t)
     parts: list[tuple[float, str | None]] = []  # (signed value, hemisphere letter)
     dms = list(_DMS.finditer(t))
     if dms:
@@ -100,12 +105,17 @@ def parse_coordinates(text: str) -> tuple[float, float]:
             parts.append((-value if hemi in "SW" else value, hemi))
     else:
         for m in _DEC.finditer(t):
-            hemi = (m.group(1) or m.group(3) or "").upper() or None
-            value = float(m.group(2))
+            hemi = (m.group(1) or m.group(4) or "").upper() or None
+            value = float(m.group(2) or m.group(3))
             parts.append((-abs(value) if hemi in ("S", "W") else value, hemi))
     if len(parts) != 2:
         raise LiveFeedError("could not read two numbers — use latitude, longitude")
     (a, ha), (b, hb) = parts
+    if len(labels) == 2 and labels[0] != labels[1] and not (ha or hb):
+        if labels[0] in ("lon", "lng"):  # "lon 55.3 lat 25.2"
+            a, b = b, a
+    elif len(labels) == 2 and labels[0] == labels[1]:
+        raise LiveFeedError("use one latitude and one longitude label, or none")
     if ha in ("E", "W") or hb in ("N", "S"):  # longitude written first
         a, b, ha, hb = b, a, hb, ha
     if (ha in ("E", "W")) or (hb in ("N", "S")):

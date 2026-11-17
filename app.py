@@ -520,7 +520,6 @@ header[data-testid="stHeader"] [role="button"] { pointer-events: auto; }
 
 /* Nav row: tab bar (st.radio) left, theme switch (st.segmented_control) right */
 .st-key-ace_navrow { gap: 4px 12px; flex-wrap: wrap !important; }
-}
 .st-key-nav [role="radiogroup"] { gap: 0 !important; flex-wrap: nowrap; }
 .st-key-nav label[data-baseweb="radio"] {
   margin: 0 !important; padding: 9px 18px 10px; cursor: pointer;
@@ -2228,12 +2227,20 @@ _TIP_PLACEMENT = {
 }
 
 
-def compute_zone_metrics(zone_readings: dict, dust_risk: str, flu_intensity: float, sickness_index: float) -> dict:
-    """Per-zone SBS score, band and BPI using the same pure functions as the building view."""
+def compute_zone_metrics(zone_readings: dict, dust_risk: str, flu_intensity: float, sickness_index: float,
+                         sim_caps: dict | None = None) -> dict:
+    """Per-zone SBS score, band and BPI using the same pure functions as the building view.
+
+    The SBS occupancy factor is scaled for a 0-150 person building, so a zone's headcount is
+    first expressed as the same fraction of the zone's own capacity (a full room = 150). The
+    capacity is the simulation capacity while the live simulation runs (`sim_caps`), otherwise
+    the top of the zone type's occupancy bounds."""
     metrics = {}
     for zone in ZONES:
         r = zone_readings[zone["id"]]
-        score = calc_sbs_risk_score(r["co2"], r["tvoc"], r["pm25"], r["occupancy"], dust_risk, flu_intensity, sickness_index)
+        cap = sim_caps[zone["id"]] if sim_caps else ZONE_TYPE_BOUNDS[zone["type"]]["occupancy"][1]
+        occ = min(max(r["occupancy"], 0) / cap, 1.0) * 150
+        score = calc_sbs_risk_score(r["co2"], r["tvoc"], r["pm25"], occ, dust_risk, flu_intensity, sickness_index)
         metrics[zone["id"]] = {"score": score, "band": sbs_risk_band(score), "bpi": calc_bpi(r["co2"])}
     return metrics
 
@@ -3111,7 +3118,8 @@ else:
     ):
         _sim_note_failure("building or zone occupancy differs from the roster")
 
-zone_metrics = compute_zone_metrics(st.session_state.zone_readings, dust_risk, flu_intensity, sickness_index)
+zone_metrics = compute_zone_metrics(st.session_state.zone_readings, dust_risk, flu_intensity, sickness_index,
+                                   sim_caps=sim.caps if sim_on else None)
 
 # Per-zone rolling history (UI-only) feeds the zone tiles' sparklines and deltas.
 for zone in ZONES:
