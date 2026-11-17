@@ -282,8 +282,12 @@ THRESHOLDS = {
     # Cleaning ticket: occupancy > occupancy_clean or TVOC > tvoc_clean; held until both are back at/below *_clear.
     "occupancy_clean": 50, "tvoc_clean": 300, "occupancy_clean_clear": 45, "tvoc_clean_clear": 270,
     "tvoc_critical": 600,                     # display only: TVOC tile / chart turns critical
-    # HEPA filter: PM2.5 > pm25_hepa (or Severe dust and rising); the PM2.5 part is held until < pm25_hepa_clear.
+    # HEPA filter: PM2.5 > pm25_hepa (or Severe dust and rising). "Rising" compares with the PM2.5 of
+    # pm25_trend_window ticks ago (pm25_rise_reference). Release by what switched it on (hepa_alert_step):
+    # the PM2.5 part holds until < pm25_hepa_clear; the dust part holds hepa_dust_dwell_ticks ticks at least,
+    # then until the dust is below Severe or PM2.5 has not risen for hepa_dust_quiet_ticks ticks in a row.
     "pm25_hepa": 35, "pm25_hepa_clear": 32,
+    "pm25_trend_window": 3, "hepa_dust_dwell_ticks": 3, "hepa_dust_quiet_ticks": 3,
     "pm25_critical": 75,                      # display only
     # Pandemic protocol: flu > 7 or sickness > 7; held until both are <= *_clear.
     "flu_pandemic": 7, "sickness_pandemic": 7, "flu_pandemic_clear": 6, "sickness_pandemic_clear": 6,
@@ -459,7 +463,7 @@ ALERT_RULE_TEXT = {
 ALERT_HOLD_NOTE = {
     "hvac_flush": f"holds until CO₂ < {THRESHOLDS['co2_flush_clear']}",
     "cleaning_ticket": f"holds until Occupancy ≤ {THRESHOLDS['occupancy_clean_clear']} ∧ TVOC ≤ {THRESHOLDS['tvoc_clean_clear']}",
-    "hepa_filter": f"holds until PM2.5 < {THRESHOLDS['pm25_hepa_clear']}",
+    "hepa_filter": f"holds until PM2.5 < {THRESHOLDS['pm25_hepa_clear']} (or dust trend ends)",
     "pandemic_protocol": f"holds until Flu ≤ {THRESHOLDS['flu_pandemic_clear']} ∧ Sickness ≤ {THRESHOLDS['sickness_pandemic_clear']}",
     "sbs_risk": f"holds until SBS < {THRESHOLDS['sbs_alert_clear']}",
 }
@@ -475,7 +479,8 @@ def _alert_still_held(key: str, r: dict) -> bool:
     if key == "cleaning_ticket":
         return not (r["occupancy"] <= th["occupancy_clean_clear"] and r["tvoc"] <= th["tvoc_clean_clear"])
     if key == "hepa_filter":
-        # Only the sustained PM2.5 part is held; "Severe dust and rising" is re-evaluated each tick.
+        # The PM2.5-source rule. The app replaces the HEPA result with hepa_alert_step(), which knows
+        # which condition switched the alert on and releases a dust-started alert by the dust rule.
         return r["pm25"] >= th["pm25_hepa_clear"]
     if key == "pandemic_protocol":
         return not (r["flu_intensity"] <= th["flu_pandemic_clear"] and r["sickness_index"] <= th["sickness_pandemic_clear"])
@@ -494,6 +499,117 @@ def apply_alert_hysteresis(raw_states: dict, was_active_keys, readings: dict) ->
         if not on and key in was and _alert_still_held(key, readings):
             states[key] = True
     return states
+
+
+# --------------------------------------------------------------------------
+# HEPA alert: which of its two conditions fired, a real PM2.5 trend, and a release per condition
+# --------------------------------------------------------------------------
+HEPA_SOURCES = ("pm25", "dust", "both")
+
+
+def hepa_sources(readings: dict, ref_pm25: float) -> tuple:
+    """(pm_high, dust_trend): the two conditions evaluate_alerts() ORs for the HEPA alert, apart:
+    PM2.5 above THRESHOLDS['pm25_hepa'], and Severe dust while PM2.5 is above the reference
+    (`prev_pm25`). tests/test_hepa.py checks that their OR is the engine's result in every case."""
+    pm25 = readings["pm25"]
+    return pm25 > THRESHOLDS["pm25_hepa"], readings["dust_risk"] == "Severe" and pm25 > ref_pm25
+
+
+def _hepa_source_of(pm_high: bool, dust_trend: bool):
+    """"pm25" | "dust" | "both" for the conditions that are true, None for neither."""
+    if pm_high and dust_trend:
+        return "both"
+    return "pm25" if pm_high else ("dust" if dust_trend else None)
+
+
+def sanitize_pm25_window(value) -> list:
+    """The PM2.5 of the last ticks (oldest first, at most THRESHOLDS['pm25_trend_window'] values), repaired:
+    anything that is not a list/tuple of finite numbers becomes []."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in value):
+        return []
+    return [float(v) for v in value][-THRESHOLDS["pm25_trend_window"]:]
+
+
+def pm25_rise_reference(window) -> float:
+    """The `prev_pm25` handed to evaluate_alerts() on a tick ("rising" is PM2.5 > this), from the PM2.5 of
+    the previous ticks (sanitize_pm25_window): the oldest of them, i.e. the PM2.5 of
+    THRESHOLDS['pm25_trend_window'] ticks ago (fewer while fewer ticks exist), provided the previous tick
+    was already above it; otherwise +inf, so nothing counts as rising. A rise therefore has to show on two
+    ticks in a row against the PM2.5 of 3 ticks ago: one tick of noise never makes a trend."""
+    w = sanitize_pm25_window(window)
+    if len(w) >= 2 and w[-1] > w[0]:
+        return w[0]
+    return math.inf
+
+
+def hepa_alert_step(was_on: bool, source, dwell, quiet, readings: dict, ref_pm25: float, tick: bool) -> tuple:
+    """One evaluation of the HEPA alert with a release that depends on what switched it on.
+    Returns (on, source, dwell, quiet); keep the last three for the next evaluation.
+
+    - Activation is exactly evaluate_alerts' (hepa_sources); `source` records which condition fired:
+      "pm25", "dust" or "both". A condition that fires while the alert is on joins the source.
+    - `dwell` counts the ticks since activation, `quiet` the ticks in a row on which PM2.5 did not rise
+      (PM2.5 <= `ref_pm25`); both move only when `tick` is true.
+    - Release, once neither condition holds: the PM2.5 part when PM2.5 < THRESHOLDS['pm25_hepa_clear'];
+      the dust part after THRESHOLDS['hepa_dust_dwell_ticks'] ticks at least, when the dust is no longer
+      Severe or `quiet` reached THRESHOLDS['hepa_dust_quiet_ticks']. "both" needs both releases.
+    - A missing or corrupted source / counter of an active alert is recovered (from the conditions true
+      now, else "pm25", the earlier behaviour; counters from 0), never raised."""
+    th = THRESHOLDS
+    pm_high, dust_trend = hepa_sources(readings, ref_pm25)
+    if not was_on:
+        if pm_high or dust_trend:
+            return True, _hepa_source_of(pm_high, dust_trend), 0, 0
+        return False, None, 0, 0
+    if source not in HEPA_SOURCES:
+        source = _hepa_source_of(pm_high, dust_trend) or "pm25"
+    dwell = dwell if type(dwell) is int and dwell >= 0 else 0
+    quiet = quiet if type(quiet) is int and quiet >= 0 else 0
+    if tick:
+        dwell = min(dwell + 1, 10_000)
+        quiet = 0 if readings["pm25"] > ref_pm25 else min(quiet + 1, 10_000)
+    has_pm = source in ("pm25", "both") or pm_high
+    has_dust = source in ("dust", "both") or dust_trend
+    source = _hepa_source_of(has_pm, has_dust)
+    if pm_high or dust_trend:
+        return True, source, dwell, quiet
+    pm_released = readings["pm25"] < th["pm25_hepa_clear"]
+    dust_released = dwell >= th["hepa_dust_dwell_ticks"] and (
+        readings["dust_risk"] != "Severe" or quiet >= th["hepa_dust_quiet_ticks"])
+    if (pm_released or not has_pm) and (dust_released or not has_dust):
+        return False, None, 0, 0
+    return True, source, dwell, quiet
+
+
+def _num(value: float) -> str:
+    """A reading with at most one decimal and no trailing ".0" (38 -> "38", 35.4 -> "35.4")."""
+    text = f"{value:.1f}"
+    return text[:-2] if text.endswith(".0") else text
+
+
+def hepa_trigger_text(source, readings: dict) -> str:
+    """What the activation log record of the HEPA alert appends: which condition fired."""
+    pm = f"PM2.5 {_num(readings['pm25'])} > {THRESHOLDS['pm25_hepa']}"
+    dust = "PM2.5 rising under Severe dust"
+    return {"pm25": f"(Trigger: {pm})", "dust": f"(Trigger: {dust})",
+            "both": f"(Trigger: {pm}; {dust})"}.get(source, "")
+
+
+# The HEPA alert's release rule as the rules panel shows it while the alert is on, per source.
+HEPA_HOLD_NOTE = {
+    "pm25": f"holds until PM2.5 < {THRESHOLDS['pm25_hepa_clear']}",
+    "dust": (f"holds {THRESHOLDS['hepa_dust_dwell_ticks']}+ ticks, until Dust < Severe or PM2.5 not rising "
+             f"for {THRESHOLDS['hepa_dust_quiet_ticks']} ticks"),
+    "both": (f"holds until PM2.5 < {THRESHOLDS['pm25_hepa_clear']} and the dust trend ends "
+             f"({THRESHOLDS['hepa_dust_dwell_ticks']}+ ticks)"),
+}
+
+
+def hepa_hold_note(source) -> str:
+    """The rules panel's HEPA release line: the active source's rule, else both rules briefly."""
+    return HEPA_HOLD_NOTE[source] if source in HEPA_SOURCES else ALERT_HOLD_NOTE["hepa_filter"]
 
 
 SEVERITY_ORDER = ("info", "elevated", "critical")
@@ -593,7 +709,7 @@ def _change_record(now, subject: str, order: tuple, before: str, after: str, sev
 
 
 def alert_log_records(states: dict, was_active_keys, readings: dict, prev_sbs_band, now,
-                      prev_severities=None) -> tuple:
+                      prev_severities=None, trigger_text=None) -> tuple:
     """Edge records for one evaluation: (records, active key set, SBS band to remember).
 
     - an alert switching on logs ALERT_META's record, at its severity at that moment;
@@ -603,7 +719,9 @@ def alert_log_records(states: dict, was_active_keys, readings: dict, prev_sbs_ba
     - with `prev_severities` (alert_severities() of the previous evaluation), while an alert stays
       on, a change of its severity logs an escalation (at the new severity) or a de-escalation
       (info), so the log always carries the severity the status and banners show. The severities
-      to remember for the next evaluation are alert_severities(states, readings, prev_severities)."""
+      to remember for the next evaluation are alert_severities(states, readings, prev_severities).
+    - `trigger_text` ({alert key: text}) is appended to that alert's activation command (the HEPA alert
+      names the condition that fired, hepa_trigger_text); ALERT_META itself is never changed."""
     was = set(was_active_keys or ())
     track = isinstance(prev_severities, dict)
     sev_now = alert_severities(states, readings, prev_severities if track else None)
@@ -612,8 +730,12 @@ def alert_log_records(states: dict, was_active_keys, readings: dict, prev_sbs_ba
         on, before = bool(states.get(key)), key in was
         if on and not before:
             meta = ALERT_META[key]
+            command = meta["command"](readings)
+            extra = trigger_text.get(key) if isinstance(trigger_text, dict) else None
+            if isinstance(extra, str) and extra:
+                command = f"{command} {extra}"
             records.append({"timestamp": now, "severity": sev_now[key],
-                            "label": meta["label"], "command": meta["command"](readings)})
+                            "label": meta["label"], "command": command})
         elif before and not on:
             meta = ALERT_CLEAR_META[key]
             records.append({"timestamp": now, "severity": meta["severity"],
@@ -1785,6 +1907,7 @@ section[data-testid="stSidebar"] > div { background: transparent !important; }
 
 /* The people layer's own element is empty (its script draws inside the plan): take it out of the flow. */
 .st-key-people_layer { display: none !important; }
+.st-key-dust_layer { display: none !important; }   /* the dust view draws inside the plan, too */
 .st-key-hover_keeper, .st-key-_ui_echo { display: none !important; }
 
 /* ---------- Footer ---------- */
@@ -3386,6 +3509,41 @@ try:
 except Exception:  # the charts work without it; only the hover label is not kept across ticks
     _hover_keeper = None
 
+# Dust storm view (display only; changes no number): wind-blown dust drawn on a canvas over the floor
+# plan. Registered like the people layer; mounted only on the Zones view while its toggle is on.
+_DUST_DIR = Path(__file__).parent / "dust_layer"
+try:
+    _dust_layer = st.components.v2.component(
+        "ace_dust",
+        js=(_DUST_DIR / "dust_layer.js").read_text(encoding="utf-8"),
+        css=(_DUST_DIR / "dust_layer.css").read_text(encoding="utf-8"),
+        isolate_styles=False,
+    )
+except Exception:  # missing files: the toggle then simply shows nothing
+    _dust_layer = None
+
+DUST_VIEW_LEVEL = {"Low": 0.0, "Medium": 0.4, "Severe": 1.0}
+
+
+def dust_view_payload(dust_risk, zone_readings, theme) -> dict:
+    """The dust storm view's data (dust_layer/README.md): the dust level (0 / 0.4 / 1 for dust_risk
+    Low / Medium / Severe, anything else 0), the wind direction, every zone's PM2.5 normalised 0..1 over
+    its type's ZONE_TYPE_BOUNDS pm25 range (3 decimals; a missing or bad reading 0) and the theme
+    ("dark" unless "light"). Pure: never raises, whatever it is given."""
+    level = DUST_VIEW_LEVEL.get(dust_risk, 0.0) if isinstance(dust_risk, str) else 0.0
+    zr = zone_readings if isinstance(zone_readings, dict) else {}
+    rooms = {}
+    for z in ZONES:
+        lo, hi = ZONE_TYPE_BOUNDS[z["type"]]["pm25"]
+        r = zr.get(z["id"])
+        v = r.get("pm25") if isinstance(r, dict) else None
+        ok = isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, (bool, np.bool_))
+        v = float(v) if ok else math.nan
+        norm = (v - lo) / (hi - lo) if math.isfinite(v) and hi > lo else 0.0
+        rooms[z["id"]] = round(min(1.0, max(0.0, norm)), 3)
+    return {"v": 1, "level": level, "wind": "north", "rooms": rooms,
+            "theme": theme if theme in ("dark", "light") else "dark"}
+
 
 def _sim_state_ok(obj) -> bool:
     """A usable SimState for this app's zones. Duck-typed on purpose: a reloaded people_sim module
@@ -3545,6 +3703,7 @@ if "history" not in st.session_state:
     st.session_state.action_log = []
     st.session_state.active_alerts = set()
     st.session_state.prev_pm25 = warmup_rows[-1]["pm25"]
+    st.session_state.pm25_window = [row["pm25"] for row in warmup_rows][-THRESHOLDS["pm25_trend_window"]:]
     st.session_state.zone_readings = {zone["id"]: dict(ZONE_TYPE_BASELINE[zone["type"]]) for zone in ZONES}
 
 # UI-only state. The zone selector and "drive" toggle live on the Zones view,
@@ -3571,6 +3730,8 @@ _sel = resolve_stale_widget_value(_sel, st.session_state["_zone_sel"],
                                   st.session_state["_ui_run"], st.session_state["_ui_shown"])
 st.session_state["selected_zone_name"] = st.session_state["_zone_sel"] = _sel
 st.session_state["drive_with_sidebar"] = bool(st.session_state.get("drive_with_sidebar", False))
+_v = st.session_state.get("dust_storm_on")  # "Dust storm view" toggle (display only), off by default
+st.session_state["dust_storm_on"] = _v if type(_v) is bool else False
 # Same cleanup guard for the live-feed controls, which only exist while the toggle is on
 # (and the manual dust slider, which is hidden while a live reading drives the risk).
 # Initial values live in session state (not as widget defaults) so re-assigning them
@@ -3598,8 +3759,22 @@ _v = st.session_state.get("tick")
 st.session_state["tick"] = _v if type(_v) is int and _v >= 0 else 9
 _v = st.session_state.get("_tick_anchor")  # wall time (time.time()) of the tick schedule's anchor
 st.session_state["_tick_anchor"] = float(_v) if type(_v) in (int, float) and math.isfinite(_v) else None
-_v = st.session_state.get("prev_pm25")  # PM2.5 the "rising" test compares with (the previous tick's)
-st.session_state["prev_pm25"] = float(_v) if type(_v) in (int, float) and math.isfinite(_v) else 0.0
+# PM2.5 of the last ticks (oldest first): the HEPA "rising" reference comes from it on each tick.
+_w = sanitize_pm25_window(st.session_state.get("pm25_window"))
+if not _w:
+    try:
+        _w = sanitize_pm25_window([float(v) for v in st.session_state.history["pm25"].tail(THRESHOLDS["pm25_trend_window"])])
+    except Exception:
+        _w = []
+st.session_state["pm25_window"] = _w
+_v = st.session_state.get("prev_pm25")  # PM2.5 the "rising" test compares with (pm25_rise_reference; +inf: none)
+st.session_state["prev_pm25"] = float(_v) if type(_v) in (int, float) and not math.isnan(_v) else pm25_rise_reference(_w)
+# The HEPA alert's source and release counters (hepa_alert_step), repaired there when they disagree.
+_v = st.session_state.get("hepa_source")
+st.session_state["hepa_source"] = _v if _v in HEPA_SOURCES else None
+for _k in ("hepa_dwell", "hepa_quiet"):
+    _v = st.session_state.get(_k)
+    st.session_state[_k] = _v if type(_v) is int and _v >= 0 else 0
 _v = st.session_state.get("active_alerts")
 st.session_state["active_alerts"] = {k for k in _v if k in ALERT_META} if isinstance(_v, (set, list, tuple)) else set()
 _v = st.session_state.get("sbs_alert_band")  # SBS band at the last evaluation while the SBS alert was on
@@ -3761,16 +3936,19 @@ else:
     tick_now, st.session_state["_tick_anchor"] = tick_due(st.session_state["_tick_anchor"], _now_ts)
 
 if tick_now:
-    # "PM2.5 rising" compares this tick's sample with the previous tick's; between ticks the same
-    # reference is kept, so a click never flips the HEPA alert's dust-and-rising part.
-    try:
-        st.session_state.prev_pm25 = float(st.session_state.history["pm25"].iloc[-1])
-    except Exception:
-        st.session_state.prev_pm25 = float(pm25)
+    # "PM2.5 rising" compares this tick's sample with the PM2.5 of 3 ticks ago, once the previous tick
+    # was above it too (pm25_rise_reference); between ticks the same reference is kept, so a click never
+    # flips the HEPA alert's dust-and-rising part.
+    st.session_state.prev_pm25 = pm25_rise_reference(st.session_state.pm25_window)
 
 raw_alert_states = evaluate_alerts(readings, st.session_state.prev_pm25)
 # Release hysteresis (both modes): an active alert stays on until its release level is reached.
 current_alert_states = apply_alert_hysteresis(raw_alert_states, st.session_state.active_alerts, readings)
+# The HEPA alert's release depends on which condition switched it on (activation is the engine's).
+(current_alert_states["hepa_filter"], st.session_state.hepa_source, st.session_state.hepa_dwell,
+ st.session_state.hepa_quiet) = hepa_alert_step(
+    "hepa_filter" in st.session_state.active_alerts, st.session_state.hepa_source, st.session_state.hepa_dwell,
+    st.session_state.hepa_quiet, readings, st.session_state.prev_pm25, tick_now)
 
 # Edge-triggered log: activations, clears and SBS band changes, so holding sliders steady never
 # repeats an entry.
@@ -3779,7 +3957,8 @@ current_alert_states = apply_alert_hysteresis(raw_alert_states, st.session_state
 _prev_sev = st.session_state.alert_severity
 _records, st.session_state.active_alerts, st.session_state.sbs_alert_band = alert_log_records(
     current_alert_states, st.session_state.active_alerts, readings, st.session_state.sbs_alert_band, now,
-    prev_severities=_prev_sev)
+    prev_severities=_prev_sev,
+    trigger_text={"hepa_filter": hepa_trigger_text(st.session_state.hepa_source, readings)})
 alert_sev = alert_severities(current_alert_states, readings, _prev_sev)
 st.session_state.alert_severity = alert_sev
 st.session_state.action_log.extend(_records)
@@ -3788,6 +3967,7 @@ st.session_state.action_log, st.session_state.log_seen = cap_action_log(st.sessi
 
 if tick_now:
     st.session_state.tick += 1
+    st.session_state.pm25_window = (st.session_state.pm25_window + [float(pm25)])[-THRESHOLDS["pm25_trend_window"]:]
     new_row = pd.DataFrame(
         [
             {
@@ -3943,6 +4123,9 @@ if view == NAV_ZONES:
             # Outside bp_plan on purpose (everything inside the plan is a grid item): the layer's
             # script finds .st-key-bp_plan itself and appends its one root node there.
             _people_layer(data=ps.to_client(sim), key="people_layer", on_event_change=_on_people_event)
+        if st.session_state["dust_storm_on"] and _dust_layer is not None:
+            # Like the people layer: its script appends one canvas to .st-key-bp_plan. Off: not mounted at all.
+            _dust_layer(data=dust_view_payload(dust_risk, st.session_state.zone_readings, THEME_MODE), key="dust_layer")
     with panel_col:
         with st.container(key="card_zone_ctl"):
             st.html('<div class="ace-card-kicker">Zone control</div><div class="ace-card-big">Focus a zone</div>')
@@ -3969,6 +4152,8 @@ if view == NAV_ZONES:
                 st.caption(f":material/link: Driving **{_driven_name}** with the sidebar sliders")
             if sim_on:
                 render_population_control(sim)
+            st.toggle("Dust storm view", key="dust_storm_on",
+                      help="Shows the dust conditions blowing across the floor plan. Display only: no reading changes.")
             st.html(build_zone_summary_html(zone_metrics))
 
     sel_metrics = zone_metrics[selected_zone["id"]]
@@ -4039,7 +4224,9 @@ else:
             height=420,
         )
     with rules_col:
-        render_rules_panel(current_alert_states, st.session_state.action_log, ALERT_HOLD_NOTE, readings, alert_sev)
+        render_rules_panel(current_alert_states, st.session_state.action_log,
+                           {**ALERT_HOLD_NOTE, "hepa_filter": hepa_hold_note(st.session_state.hepa_source)},
+                           readings, alert_sev)
 
 render_footer()
 st.session_state.log_seen = {**st.session_state.log_seen, view: len(st.session_state.action_log)}

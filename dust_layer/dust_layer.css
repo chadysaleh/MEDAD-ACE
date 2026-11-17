@@ -1,0 +1,10 @@
+/* ACE dust storm view (v1). Mounted with isolate_styles=False, so these rules are global.
+   The canvas covers the plan's padding box and never takes a pointer event. z-index 12 puts it
+   above the room buttons (8), door marks (9) and drop cues (10), below the people figures (14)
+   and a hovered room (30) with its tooltip; the plan itself is not a stacking context. */
+.st-key-bp_plan > canvas.ace-dust-canvas {
+  position: absolute; left: 0; top: 0; width: 100% !important; height: 100% !important;
+  min-width: 0; min-height: 0; margin: 0; padding: 0; border: 0; display: block;
+  z-index: 12; pointer-events: none; user-select: none;
+  will-change: transform;   /* its own compositor layer: a frame re-uploads the canvas only, never re-rasters the plan */
+}

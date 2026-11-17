@@ -25,6 +25,7 @@ _NAMES = {
     "alert_severities", "_sev_of", "UI_ECHO_KEEP", "parse_ui_echo", "resolve_stale_widget_value", "ACTION_LOG_CAP", "cap_action_log",
     "sanitize_log_seen", "BASE_TICK_SECONDS", "BASE_TICK_TOLERANCE", "tick_due",
     "_alert_banner_specs", "_floor_text", "_esc", "SEVERITY_TAG", "_terminal_line_html",
+    "HEPA_SOURCES", "hepa_sources", "_hepa_source_of", "hepa_alert_step", "_num", "hepa_trigger_text",
 }
 
 
@@ -59,15 +60,21 @@ def raw(r, prev_pm25=None):
 
 
 class Machine:
-    """The app's per-evaluation loop: evaluate, hysteresis, log records."""
+    """The app's per-evaluation loop: evaluate, hysteresis (with the HEPA alert's source-aware step, as
+    the app does), log records. Every step is a tick."""
 
     def __init__(self):
         self.active, self.band, self.log, self.sev = set(), None, [], {}
+        self.hepa = (None, 0, 0)
 
     def step(self, r, prev_pm25=None):
+        ref = r["pm25"] if prev_pm25 is None else prev_pm25
         states = APP["apply_alert_hysteresis"](raw(r, prev_pm25), self.active, r)
-        recs, self.active, self.band = APP["alert_log_records"](states, self.active, r, self.band, NOW,
-                                                                prev_severities=self.sev)
+        states["hepa_filter"], *hepa = APP["hepa_alert_step"]("hepa_filter" in self.active, *self.hepa, r, ref, True)
+        self.hepa = tuple(hepa)
+        recs, self.active, self.band = APP["alert_log_records"](
+            states, self.active, r, self.band, NOW, prev_severities=self.sev,
+            trigger_text={"hepa_filter": APP["hepa_trigger_text"](self.hepa[0], r)})
         self.sev = APP["alert_severities"](states, r, self.sev)
         self.log.extend(recs)
         return states, recs
@@ -211,12 +218,17 @@ class TestHysteresis(unittest.TestCase):
         m, states = self.run_seq(seq, prev_pm25=200.0)          # never "rising"
         self.assertEqual([s["hepa_filter"] for s in states], [True, True, True, False])
 
-    def test_hepa_dust_rising_part_is_per_tick(self):
+    def test_hepa_dust_rising_part_holds_its_dwell_then_releases(self):
+        # Changed deliberately (exact HEPA release): a dust-started alert used to drop on the first tick
+        # PM2.5 stopped rising (or, at PM2.5 >= 32, hold until PM2.5 < 32). It now holds
+        # hepa_dust_dwell_ticks ticks and releases when PM2.5 has not risen for hepa_dust_quiet_ticks ticks.
         m = Machine()
         s1, _ = m.step(quiet(pm25=20.0, dust_risk="Severe"), prev_pm25=18.0)   # rising
-        s2, _ = m.step(quiet(pm25=20.0, dust_risk="Severe"), prev_pm25=20.0)   # not rising, PM2.5 low
+        flat = [m.step(quiet(pm25=20.0, dust_risk="Severe"), prev_pm25=20.0)[0] for _ in range(3)]
         self.assertTrue(s1["hepa_filter"])
-        self.assertFalse(s2["hepa_filter"])
+        self.assertEqual([s["hepa_filter"] for s in flat], [True, True, False])
+        self.assertEqual(TH["hepa_dust_dwell_ticks"], 3)
+        self.assertEqual(TH["hepa_dust_quiet_ticks"], 3)
 
     def test_pandemic(self):
         seq = [quiet(flu_intensity=8), quiet(flu_intensity=7), quiet(flu_intensity=6, sickness_index=7),
