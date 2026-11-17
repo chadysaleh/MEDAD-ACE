@@ -206,6 +206,7 @@ class TestRandomInteractions(unittest.TestCase):
             at.toggle(key="sim_on").set_value(True).run()
             self.assertFalse(at.exception)
         last_rows = rows(at)
+        long_waits = 0  # elapses of a whole tick interval or more: each of them must tick
         for i in range(STRESS_N):
             nav = at.radio(key="nav").value
             action = rnd.choice(["theme", "nav", "slider", "slider", "elapse", "elapse", "tile", "zone",
@@ -225,7 +226,9 @@ class TestRandomInteractions(unittest.TestCase):
                     s = next(x for x in at.sidebar.slider if "Flu" in x.label or "Sickness" in x.label)
                     s.set_value(rnd.randint(1, 10)).run()
                 elif action == "elapse":
-                    elapse(at, rnd.choice([0.5, 2.0, 5.0, 5.0, 30.0]))
+                    seconds = rnd.choice([0.5, 2.0, 5.0, 5.0, 30.0])
+                    long_waits += seconds >= 5.0
+                    elapse(at, seconds)
                     at.run()
                 elif action == "tile":
                     keys = [b.key for b in at.button if b.key and b.key.startswith("clkbtn_tile_")]
@@ -255,7 +258,10 @@ class TestRandomInteractions(unittest.TestCase):
                 self.assertEqual(at.session_state["tick"], before_tick, f"step {i}: a {action} click must not tick")
             last_rows = rows(at)
         self.assertGreaterEqual(last_rows, 11)
-        self.assertGreater(at.session_state["tick"], 10 + STRESS_N // 40, "the clock did tick during the run")
+        # (A short run, e.g. ACE_STRESS_N=30, may contain no full-interval wait at all.)
+        if long_waits:
+            self.assertGreater(at.session_state["tick"], 10, "the clock did tick during the run")
+        self.assertGreaterEqual(at.session_state["tick"], 10 + min(long_waits, STRESS_N // 40))
 
     def test_random_interactions_sim_off(self):
         self._stress(False, 1)

@@ -643,6 +643,229 @@ def tick_due(last_tick_time, now, interval: float = BASE_TICK_SECONDS, tolerance
         return True, now
     return True, last_tick_time + interval
 
+
+# --------------------------------------------------------------------------
+# Sidebar drive: ONE zone, captured when the toggle is switched on
+# --------------------------------------------------------------------------
+_ZONE_FIELDS = ("co2", "tvoc", "pm25", "occupancy")
+DRIVE_RELEASE_SIGMAS = 3.0  # a released zone moves back into its bounds by at most this many step sigmas per tick
+
+
+def resolve_drive_zone(drive_on, prev_zone_id, selected_zone_id, zone_ids) -> str | None:
+    """The zone the sidebar sliders drive. None while the toggle is off (that releases the zone). While it
+    is on: the zone captured when it was switched on (`prev_zone_id`), so selecting other zones never
+    moves the drive; on the run that switches it on (or if the remembered id is invalid), the zone
+    selected at that moment."""
+    if drive_on is not True:
+        return None
+    if prev_zone_id in zone_ids:
+        return prev_zone_id
+    return selected_zone_id if selected_zone_id in zone_ids else None
+
+
+def driven_zone_reading(zone_type: str, co2, tvoc, pm25, occupancy) -> dict:
+    """The driven zone's reading from the sidebar sliders. Occupancy is clamped to the zone type's
+    occupancy bounds (a building-scale 150 never becomes "150 / 8" in one office); the air readings are
+    taken as they are, so a spike can still be scripted."""
+    lo, hi = ZONE_TYPE_BOUNDS[zone_type]["occupancy"]
+    return {"co2": float(co2), "tvoc": float(tvoc), "pm25": float(pm25),
+            "occupancy": float(min(max(float(occupancy), lo), hi))}
+
+
+def ease_into_bounds(zone_type: str, reading: dict, sigmas: float = DRIVE_RELEASE_SIGMAS) -> dict:
+    """`reading` with every value that lies outside its zone type's bounds moved toward the nearest bound
+    by at most `sigmas` x _ZONE_STEP_SIGMA (never past the bound). Values inside are returned unchanged."""
+    bounds = ZONE_TYPE_BOUNDS[zone_type]
+    out = dict(reading)
+    for field in _ZONE_FIELDS:
+        lo, hi = bounds[field]
+        value, step = float(reading[field]), sigmas * _ZONE_STEP_SIGMA[field]
+        if value > hi:
+            out[field] = max(hi, value - step)
+        elif value < lo:
+            out[field] = min(lo, value + step)
+    return out
+
+
+def step_zone(zone_type: str, prev: dict, rng: np.random.Generator) -> dict:
+    """One auto-simulation tick for a zone: simulate_zone_step (unchanged, and always called, so the random
+    draws of every other zone stay exactly as before). A reading that was outside its bounds (a zone just
+    released from the sidebar drive) does not snap to the bound, which simulate_zone_step's clip would do:
+    it eases back by at most DRIVE_RELEASE_SIGMAS step sigmas per tick (ease_into_bounds)."""
+    stepped = simulate_zone_step(zone_type, prev, rng)
+    eased = ease_into_bounds(zone_type, prev)
+    bounds = ZONE_TYPE_BOUNDS[zone_type]
+    for field in _ZONE_FIELDS:
+        lo, hi = bounds[field]
+        if not lo <= float(prev[field]) <= hi:
+            stepped[field] = eased[field]
+    return stepped
+
+
+# --------------------------------------------------------------------------
+# Manager tickets: one open ticket per zone and kind, issued and resolved by the same button
+# --------------------------------------------------------------------------
+TICKET_KINDS = ("filter", "recal", "clean")
+TICKET_SPECS = {
+    "filter": {"severity": "elevated", "label": "Maintenance Ticket", "work": "Air Filter Maintenance / Replacement"},
+    "recal": {"severity": "info", "label": "Recalibration Ticket", "work": "Sensor Recalibration"},
+    "clean": {"severity": "critical", "label": "Cleaning Dispatch", "work": "Wipe Tables & Vacuum"},
+}
+
+
+def ticket_id(number: int) -> str:
+    return f"T-{int(number):04d}"
+
+
+# A "Mark Resolved" click this soon after the ticket was issued is ignored: it is the second half of an
+# accidental double click on "Issue", not a decision to close the ticket.
+TICKET_RESOLVE_GUARD_S = 1.5
+
+
+def sanitize_open_tickets(value, zone_ids) -> dict:
+    """{zone_id: {kind: {"no": ticket number, "at": issue time}}} keeping only known zones / kinds, positive
+    int numbers and finite times."""
+    out = {}
+    if isinstance(value, dict):
+        for zid, kinds in value.items():
+            if zid not in zone_ids or not isinstance(kinds, dict):
+                continue
+            good = {}
+            for kind, t in kinds.items():
+                if (kind in TICKET_KINDS and isinstance(t, dict) and type(t.get("no")) is int and t["no"] > 0
+                        and type(t.get("at")) in (int, float) and math.isfinite(t["at"])):
+                    good[kind] = {"no": t["no"], "at": float(t["at"])}
+            if good:
+                out[zid] = good
+    return out
+
+
+def sanitize_ticket_seq(value, open_tickets: dict) -> int:
+    """The last ticket number issued: a non-negative int, never below an open ticket's number."""
+    top = max((t["no"] for kinds in open_tickets.values() for t in kinds.values()), default=0)
+    return max(value, top) if type(value) is int and value >= 0 else top
+
+
+def open_ticket_no(open_tickets: dict, zone_id: str, kind: str):
+    t = open_tickets.get(zone_id, {}).get(kind) if isinstance(open_tickets, dict) else None
+    return t.get("no") if isinstance(t, dict) else None
+
+
+def ticket_click(open_tickets: dict, seq: int, zone_id: str, kind: str, shown_no, now: float,
+                 guard: float = TICKET_RESOLVE_GUARD_S) -> tuple:
+    """Apply one click on a ticket button that was showing `shown_no` (None: "Issue", a number: "Mark
+    resolved" for that open ticket). Returns (open_tickets, seq, event) with event ("issue", n),
+    ("resolve", n) or None. A click whose button no longer matches the state (a repeated click that was
+    already handled) changes nothing, so a burst of clicks issues at most one ticket; so does a resolve
+    within `guard` seconds of the issue (a double click). Inputs are not mutated."""
+    current = open_tickets.get(zone_id, {}).get(kind)
+    if shown_no is None and current is None:
+        number = seq + 1
+        new = {z: dict(k) for z, k in open_tickets.items()}
+        new.setdefault(zone_id, {})[kind] = {"no": number, "at": float(now)}
+        return new, number, ("issue", number)
+    if shown_no is not None and current is not None and current["no"] == shown_no and now - current["at"] >= guard:
+        new = {z: dict(k) for z, k in open_tickets.items()}
+        del new[zone_id][kind]
+        if not new[zone_id]:
+            del new[zone_id]
+        return new, seq, ("resolve", shown_no)
+    return open_tickets, seq, None
+
+
+def ticket_log_record(kind: str, event: tuple, zone_name: str, detail: str, now) -> dict:
+    """Automation-log entry for a ticket event. Issue: the kind's severity, label "<label> — <zone>";
+    resolve: info, label "<label> — <zone> — Resolved"."""
+    spec, (what, number) = TICKET_SPECS[kind], event
+    tid = ticket_id(number)
+    if what == "issue":
+        return {"timestamp": now, "severity": spec["severity"], "label": f"{spec['label']} — {zone_name}",
+                "command": f"Facilio >> New Ticket {tid}: {spec['work']} — {zone_name} ({detail})", "zone": zone_name}
+    return {"timestamp": now, "severity": "info", "label": f"{spec['label']} — {zone_name} — Resolved",
+            "command": f"Facilio >> Close Ticket {tid}: {spec['work']} — {zone_name} (Resolved by Facility Manager)",
+            "zone": zone_name}
+
+
+# Cleaning gate: armed at occupancy >= threshold; once armed it stays armed until occupancy falls below
+# the release level, so a room hovering around the threshold does not flap the gate.
+CLEAN_GATE_RELEASE = 0.8
+
+
+def clean_gate_release_level(threshold: float) -> float:
+    """0.8 x threshold, but never above threshold - 1, so a room one person short of a small threshold
+    (simulation capacities are 2-3) keeps the gate armed; never below half the threshold."""
+    t = float(threshold)
+    return round(max(min(CLEAN_GATE_RELEASE * t, t - 1), 0.5 * t), 9)  # round: 0.8 x 6 is 4.800000000000001
+
+
+def cleaning_gate(was_armed, occupancy, threshold) -> bool:
+    try:
+        occ, t = float(occupancy), float(threshold)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(occ) and math.isfinite(t)):
+        return False
+    if occ >= t:
+        return True
+    return was_armed is True and occ >= clean_gate_release_level(t)
+
+
+# --------------------------------------------------------------------------
+# Live dust feed: hold the last good reading (marked stale) while the feed is down
+# --------------------------------------------------------------------------
+DUST_STALE_MAX_S = 3600.0  # a held reading is used for at most this long after it was fetched
+_DUST_LEVELS = ("Low", "Medium", "Severe")
+
+
+def _coords_key(coords) -> tuple | None:
+    try:
+        lat, lon = float(coords[0]), float(coords[1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return None
+    return round(lat, 4), round(lon, 4)
+
+
+def sanitize_dust_memory(value) -> dict | None:
+    """The remembered last good reading {"cond", "coords", "place"}, or None if it is missing or
+    malformed (checked by shape, so a reloaded live_feed module does not invalidate it)."""
+    if not isinstance(value, dict):
+        return None
+    cond, key, place = value.get("cond"), _coords_key(value.get("coords")), value.get("place")
+    fetched = getattr(cond, "fetched_at", None)
+    if (key is None or not isinstance(place, str) or getattr(cond, "level", None) not in _DUST_LEVELS
+            or type(fetched) not in (int, float) or not math.isfinite(fetched)):
+        return None
+    return {"cond": cond, "coords": key, "place": place[:120]}
+
+
+def resolve_live_dust(fresh, memory, coords, now, max_age: float = DUST_STALE_MAX_S) -> tuple:
+    """(reading to use, status, age in seconds) for this run.
+
+    status: "live" (the feed answered), "stale" (it did not, and the last good reading for these same
+    coordinates is at most `max_age` old: it is used, marked stale), "expired" (that reading is older:
+    the manual slider takes over) or "none" (no good reading for these coordinates ever)."""
+    if fresh is not None:
+        return fresh, "live", max(0.0, float(now) - float(fresh.fetched_at))
+    memory = sanitize_dust_memory(memory)
+    if memory is None or memory["coords"] != _coords_key(coords):
+        return None, "none", None
+    age = max(0.0, float(now) - float(memory["cond"].fetched_at))
+    if age <= max_age:
+        return memory["cond"], "stale", age
+    return None, "expired", age
+
+
+def view_query_value(view) -> str | None:
+    """?view= value for a view: "zones" for the zones view, none (parameter removed) for the overview."""
+    return "zones" if view == "zones" else None
+
+
+def age_text(seconds) -> str:
+    minutes = int(max(0.0, float(seconds)) // 60)
+    return "<1 min" if minutes < 1 else f"{minutes} min"
+
 # ==========================================================================
 # UI LAYER
 # ==========================================================================
@@ -1196,6 +1419,22 @@ header[data-testid="stHeader"] [role="button"] { pointer-events: auto; }
   .ace-room-id { font-size: 0.66em; font-weight: 700; color: var(--ace-text); letter-spacing: 0.06em; }
   .ace-hall span.t { display: none; }
   .ace-bp-legend .hint { display: none; }
+  /* The middle-right meeting rooms open their (hidden until hover) cards leftward too, so no card
+     reaches past the plan's right edge and widens the page. */
+  .st-key-clk_room_meeting_room_2 .ace-tip, .st-key-clk_room_meeting_room_5 .ace-tip { left: auto; right: 6px; }
+}
+@container (max-width: 440px) {
+  /* Phone widths: every column may shrink below its content's min width (no grid overflow), the frame
+     gives the rooms a little more room, zooming in no longer enlarges the text (only the row heights),
+     and a narrow room puts its status LED under the code instead of pushing it out of the room. */
+  .st-key-bp_canvas { padding: 30px 8px 14px 28px; }
+  .st-key-bp_plan {
+    font-size: calc(16px * min(var(--bp-z, 1), 1)); gap: 4px !important; padding: 4px;
+    grid-template-columns: minmax(0, 1.3fr) repeat(6, minmax(0, 1fr)) minmax(0, 1.3fr);
+  }
+  .ace-room { padding: 0.375em 0.25em; }
+  .ace-room-top { flex-wrap: wrap; row-gap: 0.25em; }
+  .ace-room-id { letter-spacing: 0.02em; }
 }
 .ace-tip {
   position: absolute; left: 6px; bottom: calc(100% + 10px); min-width: 214px; padding: 10px 12px; z-index: 40;
@@ -1747,18 +1986,15 @@ def render_header(risk_status: str, active_alert_count: int, tick: int, now: dat
 LIVE_DUST_DESC = (
     "Reads real-time dust, PM10, wind gusts and visibility for a location from Open-Meteo and "
     "sets Wind / Dust Storm Risk automatically: Medium from 100 µg/m³ of dust, Severe from 300. "
-    "Refreshes every 10 minutes and falls back to the manual slider if the feed is unreachable."
+    "Refreshes every 10 minutes. If the feed drops, the last good reading is held (marked stale) for up "
+    "to 60 minutes; after that, or if there never was one, the manual slider takes over."
 )
 
 
-@st.cache_data(ttl=600, show_spinner=False, max_entries=32)
-def _cached_dust(lat: float, lon: float) -> "live_feed.DustConditions":
-    # Raises on failure, and Streamlit never caches an exception.
-    return live_feed.fetch_conditions(lat, lon)
-
-
 def get_live_dust(lat: float, lon: float) -> tuple["live_feed.DustConditions | None", str | None]:
-    """(conditions, None) on success, (None, message) when the feed is unavailable. Never raises."""
+    """(conditions, None) on success, (None, message) when the feed is unavailable. Never raises.
+    A reading is reused for live_feed.REFRESH_S (10 min) and then fetched again; after a failure the
+    feed is not asked again for live_feed.RETRY_AFTER_FAILURE_S (60 s)."""
     if not live_feed.valid_coords(lat, lon):
         return None, "invalid coordinates"
     lat, lon = round(float(lat), 4), round(float(lon), 4)
@@ -1766,20 +2002,26 @@ def get_live_dust(lat: float, lon: float) -> tuple["live_feed.DustConditions | N
     if blocked:
         return None, blocked
     try:
-        return _cached_dust(lat, lon), None
-    except Exception as exc:  # any failure degrades to the manual slider
+        return live_feed.cached_conditions(lat, lon), None
+    except Exception as exc:  # any failure degrades to the held reading or the manual slider
         message = str(exc) if isinstance(exc, live_feed.LiveFeedError) else f"feed error ({type(exc).__name__})"
         live_feed.note_failure(lat, lon, message)
         return None, message
 
 
-def live_dust_panel_html(place: str, coords: tuple | None, cond: "live_feed.DustConditions | None", error: str | None) -> str:
-    """Readout under the live toggle: the readings behind the rating, or why the feed is down."""
+def live_dust_panel_html(place: str, coords: tuple | None, cond: "live_feed.DustConditions | None", error: str | None,
+                         status: str = "live", age_s: float | None = None) -> str:
+    """Readout under the live toggle: the readings behind the rating (live, or held and marked stale while
+    the feed is down), or why the manual slider is in use."""
     if cond is None:
         where = f"{_esc(place)}: " if place else ""
+        held = ""
+        if status == "expired" and age_s is not None:
+            held = (f" The last good reading is {_esc(age_text(age_s))} old (held for at most "
+                    f"{DUST_STALE_MAX_S / 60:.0f} min).")
         return (
             '<div class="ace-live warn"><div class="h"><span class="st"><i></i>FEED UNAVAILABLE</span></div>'
-            f'<div class="why">{where}{_esc(error or "no data")} — using the manual slider below.</div></div>'
+            f'<div class="why">{where}{_esc(error or "no data")} —{held} using the manual slider below.</div></div>'
         )
 
     def fmt(value, unit, scale=1.0, digits=0):
@@ -1795,11 +2037,20 @@ def live_dust_panel_html(place: str, coords: tuple | None, cond: "live_feed.Dust
         ("Wind / gusts", f"{'—' if cond.wind_kmh is None else format(cond.wind_kmh, '.0f')} / {fmt(cond.gust_kmh, 'km/h')}"),
         ("Visibility", fmt(cond.visibility_m, "km", 0.001, 1)),
     ]
+    if status == "stale":
+        head = f'<span class="st"><i></i>STALE · {_esc(age_text(age_s if age_s is not None else 0))}</span>'
+        why = (f'{_esc(cond.level.upper())} — {_esc(cond.reason)}. Feed down ({_esc(error or "no data")}): '
+               f"holding this reading for up to {DUST_STALE_MAX_S / 60:.0f} min.")
+        cls = "ace-live warn"
+    else:
+        head = '<span class="st"><i></i>LIVE</span>'
+        why = f"{_esc(cond.level.upper())} — {_esc(cond.reason)}"
+        cls = "ace-live"
     return (
-        f'<div class="ace-live"><div class="h"><span class="st"><i></i>LIVE</span>'
+        f'<div class="{cls}"><div class="h">{head}'
         f"<span>OBS {_esc(obs)} · {age_min}m ago</span></div>"
         + "".join(f'<div class="row"><span>{k}</span><b>{_esc(v)}</b></div>' for k, v in rows)
-        + f'<div class="why">{_esc(cond.level.upper())} — {_esc(cond.reason)}</div></div>'
+        + f'<div class="why">{why}</div></div>'
     )
 
 
@@ -1883,7 +2134,7 @@ def render_sidebar(logo_b64: str | None, sim_view: dict | None = None, slider_va
             st.caption("Regional risk feeds ingested alongside sensor data")
             live_on = st.toggle(":material/sensors: Live dust & wind feed", key="live_dust_on")  # on by default (see state guard)
             st.caption(LIVE_DUST_DESC)
-            live, live_err = None, None
+            live, live_err, live_status = None, None, "none"
             if live_on:
                 place = st.selectbox("Location", [*live_feed.LOCATIONS, live_feed.CUSTOM], key="live_loc")
                 coords = None
@@ -1900,9 +2151,15 @@ def render_sidebar(logo_b64: str | None, sim_view: dict | None = None, slider_va
                         live_err = str(exc)
                 else:
                     coords = live_feed.LOCATIONS[place]
+                live_age = None
                 if coords is not None:
-                    live, live_err = get_live_dust(*coords)
-                st.html(live_dust_panel_html(place, coords, live, live_err))
+                    fresh, live_err = get_live_dust(*coords)
+                    if fresh is not None:
+                        # The last good reading, held (marked stale) if the feed drops later.
+                        st.session_state["live_dust_last"] = {"cond": fresh, "coords": _coords_key(coords), "place": place}
+                    live, live_status, live_age = resolve_live_dust(
+                        fresh, st.session_state.get("live_dust_last"), coords, time.time())
+                st.html(live_dust_panel_html(place, coords, live, live_err, live_status, live_age))
             dust_label = ":material/storm: Wind / Dust Storm Risk"
             dust_options = ["Low", "Medium", "Severe"]
             if live is not None:
@@ -1931,6 +2188,7 @@ def render_sidebar(logo_b64: str | None, sim_view: dict | None = None, slider_va
         "occupancy": occupancy,
         "dust_risk": dust_risk,
         "dust_live": live is not None,
+        "dust_status": live_status if live is not None else "manual",  # "live" | "stale" | "manual"
         "flu_intensity": flu_intensity,
         "sickness_index": sickness_index,
     }
@@ -2203,6 +2461,24 @@ def build_sbs_figure(hist: pd.DataFrame) -> go.Figure:
     return fig
 
 
+# Building a Plotly figure costs ~20-30 ms (property validation), and most reruns are clicks between two
+# ticks, when a chart's data has not changed. The figures are therefore built once per distinct input and
+# reused. The theme is part of the key because the builders read the palette T. st.plotly_chart copies a
+# figure (to_dict) before serialising it and never modifies it, so sharing the cached object is safe.
+_TREND_BUILDERS = {"co2": "build_co2_bpi_figure", "voc": "build_tvoc_pm25_figure", "sbs": "build_sbs_figure"}
+
+
+@st.cache_resource(max_entries=24, show_spinner=False)
+def _cached_trend_figure(kind: str, theme_mode: str, hist: pd.DataFrame) -> go.Figure:
+    return globals()[_TREND_BUILDERS[kind]](hist)
+
+
+@st.cache_resource(max_entries=24, show_spinner=False)
+def _cached_metric_figure(theme_mode: str, metric: str, times: tuple, values: np.ndarray,
+                          zone_threshold: int | None, scope: str) -> go.Figure:
+    return build_metric_figure(metric, list(times), values, zone_threshold=zone_threshold, scope=scope)
+
+
 def render_chart_card(key: str, title: str, legend: list, fig: go.Figure) -> None:
     legend_html = "".join(
         f'<span class="ace-legend-item" style="--c:{color}"><i></i>{_esc(name)} <b>{_esc(value)}</b></span>'
@@ -2222,19 +2498,19 @@ def render_trend_charts(history: pd.DataFrame) -> None:
         render_chart_card(
             "co2", "CO₂ & Brain Power Index",
             [("CO₂", f"{last['co2']:.0f} ppm", T["cyan"]), ("BPI", f"{_floor_text(last['bpi'])}%", T["emerald"])],
-            build_co2_bpi_figure(hist),
+            _cached_trend_figure("co2", THEME_MODE, hist),
         )
     with c2:
         render_chart_card(
             "voc", "TVOC & Particulate Matter",
             [("TVOC", f"{last['tvoc']:.0f} µg/m³", T["blue"]), ("PM2.5", f"{last['pm25']:.0f} µg/m³", T["violet"])],
-            build_tvoc_pm25_figure(hist),
+            _cached_trend_figure("voc", THEME_MODE, hist),
         )
     with c3:
         render_chart_card(
             "sbs", "Sick Building Syndrome Risk",
             [("SBS", f"{_floor_text(last['sbs_risk_score'])}/100", sbs_color)],
-            build_sbs_figure(hist),
+            _cached_trend_figure("sbs", THEME_MODE, hist),
         )
 
 
@@ -2378,7 +2654,7 @@ def render_metric_panel(scope: str, metric: str | None, times: list, values, *, 
     spec = METRIC_SPECS[metric]
     y = np.array([float(v) if v is not None and np.isfinite(v) else np.nan for v in values], dtype=float)
     finite = y[np.isfinite(y)]
-    fig = build_metric_figure(metric, times, y, zone_threshold=zone_threshold, scope=scope)
+    fig = _cached_metric_figure(THEME_MODE, metric, tuple(str(t) for t in times), y, zone_threshold, scope)
     color = _metric_color(metric, y, zone_threshold)
     if finite.size:
         stats = (("Now", finite[-1]), ("Min", finite.min()), ("Avg", finite.mean()), ("Max", finite.max()))
@@ -2581,11 +2857,12 @@ def _room_html(zone: dict, reading: dict, m: dict, selected: bool, cap: int | No
 # never trigger a Streamlit rerun: it just sets two CSS variables (--bp-w, --bp-z) and remembers them
 # in localStorage. Static code only; it never receives user input.
 _BP_JS = r'''(function () {
-  var VERSION = 1;
+  var VERSION = 2;
   if (window.__aceBp && window.__aceBp.v === VERSION) { window.__aceBp.sync(); return; }
   if (window.__aceBp) window.__aceBp.destroy();
 
-  var KEY = 'ace.bp.v1', W0 = 71.5, WMIN = 40, WMAX = 100, ZMIN = 0.7, ZMAX = 1.3, ZSTEP = 0.1;
+  // WMIN 55: at a 1366 px window with the sidebar open, the narrowest room (OF-03) is then ~56 px wide.
+  var KEY = 'ace.bp.v1', W0 = 71.5, WMIN = 55, WMAX = 100, ZMIN = 0.7, ZMAX = 1.3, ZSTEP = 0.1;
   var root = document.documentElement;
   var clamp = function (v, a, b) { return Math.min(b, Math.max(a, v)); };
   var st = { w: W0, z: 1 };
@@ -2638,6 +2915,9 @@ _BP_JS = r'''(function () {
     var box = h.closest('.st-key-zone_layout');
     if (!box) return;
     drag = { box: box, id: e.pointerId };
+    // preventDefault below also stops the browser from focusing the handle, so focus it here: the arrow
+    // keys then resize the plan instead of going to whatever had focus before (e.g. the view switch).
+    try { h.focus({ preventScroll: true }); } catch (err) {}
     try { h.setPointerCapture(e.pointerId); } catch (err) {}
     document.body.classList.add('ace-bp-dragging');
     e.preventDefault();
@@ -2651,8 +2931,10 @@ _BP_JS = r'''(function () {
   listen('pointercancel', function (e) { if (drag && e.pointerId === drag.id) endDrag(); });
   listen('lostpointercapture', function (e) { if (drag && e.pointerId === drag.id) endDrag(); });
   listen('keydown', function (e) {
-    var h = e.target.closest && e.target.closest('.ace-bp-handle');
-    if (!h) return;
+    // Only while the handle itself has focus; handled keys go nowhere else.
+    var h = document.activeElement;
+    if (!h || !h.classList || !h.classList.contains('ace-bp-handle') || e.target !== h) return;
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     var step = e.shiftKey ? 10 : 2, w = null;
     if (e.key === 'ArrowLeft') w = st.w - step;
     else if (e.key === 'ArrowRight') w = st.w + step;
@@ -2660,6 +2942,7 @@ _BP_JS = r'''(function () {
     else if (e.key === 'End') w = WMAX;
     if (w === null) return;
     e.preventDefault();
+    e.stopPropagation();
     change({ w: w }, true);
   });
   listen('dblclick', function (e) {
@@ -2709,7 +2992,7 @@ def _bp_bar_html(n_alarm: int) -> str:
         '<span class="lbl ace-bp-zoomlbl">100%</span>'
         '<button type="button" class="wide" data-bp-act="reset" title="Reset size">Reset</button></div></div>'
         '<div class="ace-bp-handle" role="separator" aria-orientation="vertical" aria-label="Drag to resize the floor plan" '
-        'aria-valuemin="40" aria-valuemax="100" aria-valuenow="72" tabindex="0" title="Drag to resize · double-click to reset"><i></i></div>'
+        'aria-valuemin="55" aria-valuemax="100" aria-valuenow="72" tabindex="0" title="Drag to resize · double-click to reset"><i></i></div>'
         f"<script>{_BP_JS}</script>"
     )
 
@@ -2829,6 +3112,8 @@ def render_zone_metric_panel(zone: dict, zone_hist: list, times: list, sim_cap: 
 def _log_manager_action(severity: str, label: str, command: str, zone_name: str) -> None:
     """on_click callback: runs *before* the next script pass, so every view
     rendered in that pass already sees the new log entry."""
+    if not isinstance(st.session_state.get("action_log"), list):
+        st.session_state["action_log"] = []
     st.session_state.action_log.append(
         {"timestamp": datetime.now(), "severity": severity, "label": label, "command": command, "zone": zone_name}
     )
@@ -2842,69 +3127,89 @@ def _control_head_html(icon: str, title: str, sub: str, led_text: str, led_on: b
     )
 
 
+def _ticket_action(zone_id: str, kind: str, shown_no, zone_name: str, detail: str) -> None:
+    """on_click of a ticket button: issue a ticket, or resolve the open one (ticket_click). The button's
+    state when it was drawn (`shown_no`) is passed along, so a repeated click that was already handled
+    does nothing instead of issuing a second ticket."""
+    tickets = sanitize_open_tickets(st.session_state.get("open_tickets"), _SIM_ZONE_IDS)
+    seq = sanitize_ticket_seq(st.session_state.get("ticket_seq"), tickets)
+    tickets, seq, event = ticket_click(tickets, seq, zone_id, kind, shown_no, time.time())
+    st.session_state["open_tickets"], st.session_state["ticket_seq"] = tickets, seq
+    if event is not None:
+        rec = ticket_log_record(kind, event, zone_name, detail, datetime.now())
+        _log_manager_action(rec["severity"], rec["label"], rec["command"], zone_name)
+
+
+def _ticket_button(label: str, key: str, icon: str, zone: dict, kind: str, detail: str, *, armed: bool = True,
+                   help_text: str | None = None) -> None:
+    """The control module's one button: "<label>" while no ticket of this kind is open for the zone,
+    "Mark Resolved · T-nnnn" while one is (resolving is always allowed; issuing needs `armed`)."""
+    open_no = open_ticket_no(st.session_state.get("open_tickets", {}), zone["id"], kind)
+    if open_no is None:
+        st.button(label, key=key, icon=icon, width="stretch", disabled=not armed, help=help_text,
+                  on_click=_ticket_action, args=(zone["id"], kind, None, zone["name"], detail))
+    else:
+        st.button(f"Mark Resolved · {ticket_id(open_no)}", key=key, icon=":material/task_alt:", width="stretch",
+                  help=f"Ticket {ticket_id(open_no)} is open for {zone['name']}. Click once the work is done to close it.",
+                  on_click=_ticket_action, args=(zone["id"], kind, open_no, zone["name"], detail))
+
+
 def render_manager_actions(zone: dict, reading: dict, sim_cap: int | None = None) -> None:
-    """Three industrial control modules. Cleaning dispatch is disabled below the occupancy threshold
-    (while the live simulation runs: until the room is full, i.e. at its simulation capacity `sim_cap`)."""
-    zone_name = zone["name"]
+    """Three industrial control modules, each holding at most one open ticket per zone. Cleaning dispatch
+    is disabled below the occupancy threshold (while the live simulation runs: until the room is full,
+    i.e. at its simulation capacity `sim_cap`); once armed, the gate stays armed until occupancy falls
+    below clean_gate_release_level (hysteresis, state in clean_gate_armed)."""
     threshold = ZONE_CLEANING_THRESHOLD[zone["type"]] if sim_cap is None else sim_cap
     occ = reading["occupancy"]
-    armed = occ >= threshold
+    armed = zone["id"] in st.session_state.get("clean_gate_armed", set())
+    release = clean_gate_release_level(threshold)
+    tickets = st.session_state.get("open_tickets", {}).get(zone["id"], {})
     c1, c2, c3 = st.columns(3)
 
     # Each module carries a gauge row so the three buttons line up horizontally.
     pm_limit = THRESHOLDS["pm25_hepa"]  # same PM2.5 level evaluate_alerts() treats as sustained-high
     pm_over = reading["pm25"] > pm_limit
+    def led(kind: str, text: str) -> str:
+        return f"OPEN · {ticket_id(tickets[kind]['no'])}" if kind in tickets else text
+
     with c1, st.container(key="ctl_filter"):
         st.html(
             _control_head_html("air", "Air Filter Maintenance", "Facilio ticket · inspection / replacement",
-                               "SERVICE ADVISED" if pm_over else "READY", True, T["rose"] if pm_over else T["amber"])
+                               led("filter", "SERVICE ADVISED" if pm_over else "READY"), True,
+                               T["rose"] if pm_over else T["amber"])
             + f'<div class="ace-ctl-gauge"><span>PARTICULATE LOAD · PM2.5</span>'
             f'<span><b>{reading["pm25"]:.0f}</b> / {pm_limit} µg/m³</span></div>'
             f'<div class="ace-ctl-bar"><i style="width:{min(max(reading["pm25"], 0) / pm_limit, 1.0) * 100:.0f}%"></i></div>'
         )
-        st.button(
-            "Issue Filter Ticket", key="btn_air_filter", icon=":material/confirmation_number:", width="stretch",
-            on_click=_log_manager_action,
-            args=("elevated", f"Maintenance Ticket — {zone_name}",
-                  f"Facilio >> New Ticket: Air Filter Maintenance / Replacement — {zone_name} (Requested by Facility Manager)",
-                  zone_name),
-        )
+        _ticket_button("Issue Filter Ticket", "btn_air_filter", ":material/confirmation_number:", zone, "filter",
+                       "Requested by Facility Manager")
 
     with c2, st.container(key="ctl_recal"):
         st.html(
             _control_head_html("tune", "Sensor Recalibration", "Facilio ticket · AM319 / VS133 sensor suite",
-                               "READY", True, T["cyan"])
+                               led("recal", "READY"), True, T["cyan"])
             + '<div class="ace-ctl-gauge"><span>CO₂ · TVOC · PM2.5 · TOF</span><span><b>4</b> / 4 channels</span></div>'
             '<div class="ace-ctl-bar"><i style="width:100%"></i></div>'
         )
-        st.button(
-            "Issue Recalibration", key="btn_recalibrate", icon=":material/precision_manufacturing:", width="stretch",
-            on_click=_log_manager_action,
-            args=("info", f"Recalibration Ticket — {zone_name}",
-                  f"Facilio >> New Ticket: Sensor Recalibration — {zone_name} (Requested by Facility Manager)",
-                  zone_name),
-        )
+        _ticket_button("Issue Recalibration", "btn_recalibrate", ":material/precision_manufacturing:", zone, "recal",
+                       "Requested by Facility Manager")
 
     with c3, st.container(key="ctl_clean"):
         pct = min(max(occ, 0) / threshold, 1.0) * 100 if threshold else 100
         st.html(
             _control_head_html("cleaning_services", "Cleaning Dispatch", "Wipe tables & vacuum · occupancy-gated",
-                               "ARMED" if armed else "STANDBY", armed, T["rose"])
+                               led("clean", "ARMED" if armed else "STANDBY"), armed or "clean" in tickets, T["rose"])
             + f'<div class="ace-ctl-gauge"><span>OCCUPANCY GATE</span><span><b>{occ:.0f}</b> / {threshold}</span></div>'
             f'<div class="ace-ctl-bar{"" if armed else " off"}"><i style="width:{pct:.0f}%"></i></div>'
         )
-        st.button(
-            "Dispatch Cleaners", key="btn_dispatch_cleaners", icon=":material/cleaning_services:", width="stretch",
-            disabled=not armed,
-            help=None if armed else (
-                f"Unlocks at occupancy ≥ {threshold} (currently {occ:.0f})." if sim_cap is None
-                else f"Unlocks when the room is full: occupancy ≥ {threshold} (currently {occ:.0f})."
-            ),
-            on_click=_log_manager_action,
-            args=("critical", f"Cleaning Dispatch — {zone_name}",
-                  f"Facilio >> New Ticket: Wipe Tables & Vacuum — {zone_name} (Trigger: Occupancy {occ:.0f} >= {threshold})",
-                  zone_name),
-        )
+        if armed:
+            gate_help = f"Armed at occupancy ≥ {threshold}; stays armed until occupancy drops below {release:g}."
+        elif sim_cap is None:
+            gate_help = f"Unlocks at occupancy ≥ {threshold} (currently {occ:.0f})."
+        else:
+            gate_help = f"Unlocks when the room is full: occupancy ≥ {threshold} (currently {occ:.0f})."
+        _ticket_button("Dispatch Cleaners", "btn_dispatch_cleaners", ":material/cleaning_services:", zone, "clean",
+                       f"Trigger: Occupancy {occ:.0f} >= {threshold}", armed=armed, help_text=gate_help)
 
 
 # --------------------------------------------------------------------------
@@ -3167,6 +3472,8 @@ if "history" not in st.session_state:
 # run stops Streamlit's widget cleanup from discarding them in the meantime.
 # Values are validated so a stale or corrupted entry can never break a rerun.
 _ZONE_NAMES = [zone["name"] for zone in ZONES]
+_ZONE_ID_BY_NAME = {zone["name"]: zone["id"] for zone in ZONES}
+_ZONE_NAME_BY_ID = {zone["id"]: zone["name"] for zone in ZONES}
 _sel = st.session_state.get("selected_zone_name")
 st.session_state["selected_zone_name"] = _sel if _sel in _ZONE_NAMES else _ZONE_NAMES[0]
 st.session_state["drive_with_sidebar"] = bool(st.session_state.get("drive_with_sidebar", False))
@@ -3226,11 +3533,27 @@ if sim_on and not _sim_was_on:
     _last = st.session_state.get("_sim_l1_last")
     st.session_state["_sim_l1_param"] = dict(_last) if isinstance(_last, dict) else dict(L1_SLIDER_DEFAULTS)
     st.session_state["_sim_drive_saved"] = st.session_state["drive_with_sidebar"]
+    st.session_state["_sim_drive_zone_saved"] = st.session_state.get("drive_zone_id")
 elif not sim_on and _sim_was_on:
     st.session_state["drive_with_sidebar"] = bool(st.session_state.pop("_sim_drive_saved", False))
+    st.session_state["drive_zone_id"] = st.session_state.pop("_sim_drive_zone_saved", None)
 if sim_on:
     st.session_state["drive_with_sidebar"] = False
 st.session_state["_sim_was_on"] = sim_on
+
+# The one zone the sidebar sliders drive (None while the toggle is off): captured on the run the toggle
+# is switched on, kept while the user selects other zones, released when it is switched off.
+st.session_state["drive_zone_id"] = resolve_drive_zone(
+    st.session_state["drive_with_sidebar"], st.session_state.get("drive_zone_id"),
+    _ZONE_ID_BY_NAME[st.session_state["selected_zone_name"]], _SIM_ZONE_IDS)
+
+# Manager tickets (one open ticket per zone and kind) and the cleaning gates' armed zones.
+st.session_state["open_tickets"] = sanitize_open_tickets(st.session_state.get("open_tickets"), _SIM_ZONE_IDS)
+st.session_state["ticket_seq"] = sanitize_ticket_seq(st.session_state.get("ticket_seq"), st.session_state["open_tickets"])
+_v = st.session_state.get("clean_gate_armed")
+st.session_state["clean_gate_armed"] = {z for z in _v if z in _SIM_ZONE_IDS} if isinstance(_v, (set, list, tuple)) else set()
+# The live dust feed's last good reading (held, marked stale, while the feed is down).
+st.session_state["live_dust_last"] = sanitize_dust_memory(st.session_state.get("live_dust_last"))
 _v = st.session_state.get("_sim_l1_param")
 if _v is not None and not (isinstance(_v, dict) and all(
         type(_v.get(k)) is int and lo <= _v[k] <= hi for k, _, _, _, lo, hi in _L1_MIRROR_ROWS)):
@@ -3300,6 +3623,7 @@ if not sim_on:
 co2, tvoc, pm25, occupancy = inputs["co2"], inputs["tvoc"], inputs["pm25"], inputs["occupancy"]
 dust_risk, flu_intensity, sickness_index = inputs["dust_risk"], inputs["flu_intensity"], inputs["sickness_index"]
 dust_live = inputs["dust_live"]
+dust_status = inputs["dust_status"]  # "live" | "stale" | "manual"
 
 # --------------------------------------------------------------------------
 # Compute this tick's readings
@@ -3396,25 +3720,20 @@ risk_status = overall_status([k for k, on in current_alert_states.items() if on]
 
 selected_zone = next(zone for zone in ZONES if zone["name"] == st.session_state["selected_zone_name"])
 drive_with_sidebar = st.session_state["drive_with_sidebar"]
+drive_zone_id = st.session_state["drive_zone_id"]  # the one driven zone (None: drive off)
 
-# The selected+driven zone takes the live sidebar values directly on every run (so it follows the
-# sliders at once); on a tick everything else drifts on its own.
+# The driven zone (captured when the drive was switched on, whichever zone is selected now) takes the
+# live sidebar values directly on every run (so it follows the sliders at once); on a tick everything
+# else drifts on its own, and a zone just released from the drive eases back into its bounds (step_zone).
 # (While the live simulation is on, the zones were already stepped by it above.)
 if not sim_on:
     _zone_rng = np.random.default_rng(st.session_state.tick)
     for zone in ZONES:
         zid = zone["id"]
-        if drive_with_sidebar and zid == selected_zone["id"]:
-            st.session_state.zone_readings[zid] = {
-                "co2": co2,
-                "tvoc": tvoc,
-                "pm25": pm25,
-                "occupancy": occupancy,
-            }
+        if zid == drive_zone_id:
+            st.session_state.zone_readings[zid] = driven_zone_reading(zone["type"], co2, tvoc, pm25, occupancy)
         elif tick_now:
-            st.session_state.zone_readings[zid] = simulate_zone_step(
-                zone["type"], st.session_state.zone_readings[zid], _zone_rng
-            )
+            st.session_state.zone_readings[zid] = step_zone(zone["type"], st.session_state.zone_readings[zid], _zone_rng)
 else:
     # One source of truth: the building headcount is the roster, and every zone's is its count.
     _occ = ps.occupancy(sim)
@@ -3425,6 +3744,15 @@ else:
 
 zone_metrics = compute_zone_metrics(st.session_state.zone_readings, dust_risk, flu_intensity, sickness_index,
                                    sim_caps=sim.caps if sim_on else None)
+
+# Cleaning gates, every zone every run (hysteresis): armed at the threshold (the simulation capacity
+# while the simulation runs), disarmed only below clean_gate_release_level.
+st.session_state["clean_gate_armed"] = {
+    zone["id"] for zone in ZONES
+    if cleaning_gate(zone["id"] in st.session_state["clean_gate_armed"],
+                     st.session_state.zone_readings[zone["id"]]["occupancy"],
+                     sim.caps[zone["id"]] if sim_on else ZONE_CLEANING_THRESHOLD[zone["type"]])
+}
 
 # Per-zone rolling history (UI-only) feeds the zone tiles' sparklines and deltas: one point per tick.
 # Between ticks the tiles show the current reading as the newest point (display only), so a driven
@@ -3455,10 +3783,28 @@ def zone_display_history(zid: str) -> list:
 # *before* the script — so the log is complete before any view reads it, the
 # same guarantee the old "process Zones tab first" ordering provided.
 
+# The view is kept in the URL (?view=zones; the default overview has none), so a reload or a shared link
+# opens the same view. The nav radio is not bound to the URL (binding would serialise its formatted,
+# icon-carrying label); the parameter is read once when a session starts and written when the view changes.
+_vq = st.query_params.get("view")
+if "nav" not in st.session_state and _vq in _LOG_VIEWS:
+    st.session_state["nav"] = _vq
+elif st.session_state.get("nav") not in (None, *_LOG_VIEWS):
+    st.session_state["nav"] = NAV_OVERVIEW  # a corrupted value would leave the radio with nothing selected
+
 view, theme_choice = render_header(risk_status, sum(current_alert_states.values()), st.session_state.tick, tick_time,
                                    logo_b64)
 if view not in _LOG_VIEWS:
     view = NAV_OVERVIEW
+_vq_want = view_query_value(view)
+if st.query_params.get("view") != _vq_want:
+    try:
+        if _vq_want is None:
+            del st.query_params["view"]
+        else:
+            st.query_params["view"] = _vq_want
+    except Exception:
+        pass
 # Entries logged since this view was last rendered get the NEW badge (each view keeps its own
 # boundary, so an alert that fired while the other view was showing is still NEW here).
 log_new_from = st.session_state.log_seen[view]
@@ -3481,7 +3827,7 @@ if view == NAV_ZONES:
         "Layer 1 · Sensing — 13 independently monitored zones",
         "Floor Plan & Zone Management",
         _chip(f"{n_alarm} zones in alarm", T["rose"] if n_alarm else T["emerald"])
-        + _chip(f"Dust {dust_risk}{' · live' if dust_live else ''}", T["amber"] if dust_risk != "Low" else None),
+        + _chip(f"Dust {dust_risk}{' · ' + dust_status if dust_live else ''}", T["amber"] if dust_risk != "Low" else None),
     )
 
     with st.container(key="zone_layout"):
@@ -3498,16 +3844,26 @@ if view == NAV_ZONES:
         with st.container(key="card_zone_ctl"):
             st.html('<div class="ace-card-kicker">Zone control</div><div class="ace-card-big">Focus a zone</div>')
             st.selectbox("Select Zone", _ZONE_NAMES, key="selected_zone_name")
+            _driven_name = _ZONE_NAME_BY_ID.get(drive_zone_id)
             st.toggle(
                 "Drive with sidebar Layer 1 sliders",
                 key="drive_with_sidebar",
                 disabled=sim_on,
-                help="When on, this zone's readings are taken directly from the CO2/TVOC/PM2.5/Occupancy "
-                "sliders in the sidebar instead of auto-simulating, so you can script a scenario for one room."
-                if not sim_on else
-                "Unavailable during the live simulation: every room's readings follow the people in it. "
-                "Switch the simulation off in the sidebar to drive a zone with the sliders again.",
+                help=(
+                    "Unavailable during the live simulation: every room's readings follow the people in it. "
+                    "Switch the simulation off in the sidebar to drive a zone with the sliders again."
+                    if sim_on else
+                    f"Driving {_driven_name}: its CO2/TVOC/PM2.5/Occupancy readings are taken directly from the "
+                    "sidebar sliders (occupancy capped at the room's capacity). Selecting another zone does not "
+                    "move the drive; switch this off to release the room, which then drifts back on its own."
+                    if _driven_name else
+                    "When on, the zone selected now takes its readings directly from the CO2/TVOC/PM2.5/Occupancy "
+                    "sliders in the sidebar instead of auto-simulating, so you can script a scenario for one room. "
+                    "The drive stays on that room while you look at others."
+                ),
             )
+            if _driven_name and not sim_on:
+                st.caption(f":material/link: Driving **{_driven_name}** with the sidebar sliders")
             if sim_on:
                 render_population_control(sim)
             st.html(build_zone_summary_html(zone_metrics))
@@ -3516,7 +3872,8 @@ if view == NAV_ZONES:
     if sim_on:
         _mode_chip = _chip("Live simulation", T["cyan"])
     else:
-        _mode_chip = _chip("Sidebar-driven" if drive_with_sidebar else "Auto-simulated", T["cyan"] if drive_with_sidebar else None)
+        _sel_driven = drive_zone_id == selected_zone["id"]
+        _mode_chip = _chip("Sidebar-driven" if _sel_driven else "Auto-simulated", T["cyan"] if _sel_driven else None)
     section_header(
         f"Zone telemetry · {_zone_code(selected_zone)}",
         selected_zone["name"],

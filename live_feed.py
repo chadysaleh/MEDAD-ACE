@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -181,6 +182,31 @@ def fetch_conditions(lat: float, lon: float) -> DustConditions:
         visibility_m=_num(wx.get("visibility")), wind_kmh=_num(wx.get("wind_speed_10m")), gust_kmh=_num(wx.get("wind_gusts_10m")),
         observed=str(wx.get("time") or air.get("time") or ""), fetched_at=time.time(),
     )
+
+
+# Readings are reused for REFRESH_S, then fetched again on the next request (the app reruns every
+# few seconds on its tick clock, so an idle page refreshes too). Shared by all sessions; failures are
+# never stored. Bounded to CACHE_MAX locations (the oldest reading is dropped first).
+REFRESH_S = 600.0
+CACHE_MAX = 32
+_cache: dict[tuple[float, float], DustConditions] = {}
+_cache_lock = threading.Lock()
+
+
+def cached_conditions(lat: float, lon: float) -> DustConditions:
+    """The cached reading for (lat, lon) while it is younger than REFRESH_S (by its fetched_at),
+    otherwise a new fetch_conditions(). Raises LiveFeedError on failure (nothing is cached then)."""
+    key = (round(lat, 4), round(lon, 4))
+    with _cache_lock:
+        hit = _cache.get(key)
+    if hit is not None and 0 <= time.time() - hit.fetched_at < REFRESH_S:
+        return hit
+    fresh = fetch_conditions(lat, lon)
+    with _cache_lock:
+        _cache[key] = fresh
+        while len(_cache) > CACHE_MAX:
+            del _cache[min(_cache, key=lambda k: _cache[k].fetched_at)]
+    return fresh
 
 
 # After a failure, don't hit the network again for a minute: otherwise every widget

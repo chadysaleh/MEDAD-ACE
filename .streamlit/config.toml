@@ -1,6 +1,12 @@
 [server]
 headless = true
 
+[runner]
+# Streamlit runs a full gc.collect(2) after every script run by default. With plotly / pandas loaded that
+# takes ~100+ ms, during which no message reaches the browser: every click felt ~100 ms slower.
+# Python's automatic (generational) garbage collection still runs as usual.
+postScriptGC = false
+
 [client]
 # Hide Streamlit's developer menu / deploy button so the custom sticky header
 # owns the top of the canvas.
