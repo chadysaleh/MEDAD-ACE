@@ -70,6 +70,9 @@ Rules:
 
 - `tick` is the sim step counter. Several renders may carry the same `tick`
   (widget reruns between steps); the client must treat a repeated payload as a no-op.
+  The people can change while `tick` stays the same (add, remove or drop between
+  steps), so "repeated" means the people list is equal, not that `tick` is equal.
+- At most 6 people are in the corridor at once, at most 2 of them pausing (`to: null`).
 - `caps` lists all 13 zones.
 - `entrance` names the point where people enter and leave. `"south"` is the bottom edge
   of the plan at the gutter between `office_5` and `office_6`.
