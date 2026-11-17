@@ -29,8 +29,17 @@ const DOORS = {
   meeting_room_1: { side: 'b', f: 0.5 }, meeting_room_2: { side: 'b', f: 0.5 }, meeting_room_3: { side: 'b', f: 0.5 },
   meeting_room_4: { side: 't', f: 0.5 }, meeting_room_5: { side: 't', f: 0.5 }, meeting_room_6: { side: 't', f: 0.5 },
 };
+// The loft is open plan: besides its door onto the meeting-room gutter it opens onto the office
+// corridor above it (the engine's grid puts the loft right below the two offices).
+const LOFT_TOP = 'loft~t';
 const DEFAULT_CAP = (z) => (z.indexOf('office') === 0 ? 2 : 3);
 const HALL_SPOTS = 8;
+/* Walking pace, in figure heights per second. A walk on a reserved slot is timed to end when the
+ * engine moves the person into the room (eta sim steps after the departure payload), so the figure and
+ * the room headcount change together. Long routes speed up to a brisk walk with longer strides; spare
+ * time is spent standing outside the destination door, never walking slower than V_MIN unless there is
+ * no clear place to stand. */
+const V_NORM = 3.4, V_MIN = 1.5, V_MAX = 11, V_MAX_PX = 190;
 
 /* ------------------------------------------------------------------ figure art
  * Original, deliberately simple characters: round head, capsule body, two legs.
@@ -127,6 +136,7 @@ function freeRects(inner, obs, gap, minW, minH) {
 }
 
 const GX = 3, GY = 3;               // minimum spacing between two figures
+const hits = (a, b, g) => a.x1 - g < b.x2 && a.x2 + g > b.x1 && a.y1 - g < b.y2 && a.y2 + g > b.y1;
 /* Largest figure height that lets n figures stand in rect with c columns. */
 function fitH(rect, n, c) {
   const r = Math.ceil(n / c);
@@ -208,6 +218,12 @@ function singleton() {
       root.appendChild(c);
       cues[z] = c;
     }
+    const d2 = document.createElement('i');
+    d2.className = 'ace-ppl-door';
+    d2.setAttribute('data-room', 'loft');
+    d2.setAttribute('data-side', 't');
+    root.appendChild(d2);
+    doorEls[LOFT_TOP] = d2;
     entrEl = document.createElement('i');
     entrEl.className = 'ace-ppl-entr';
     const lab = document.createElement('span');
@@ -286,15 +302,18 @@ function singleton() {
           const e = parts[i];
           const eb = e.getBoundingClientRect();
           if (eb.width < 1 || eb.height < 1) continue;
-          let x1 = eb.left, x2 = eb.right;
-          const y1 = eb.top, y2 = eb.bottom;
+          let x1 = eb.left, x2 = eb.right, y1 = eb.top, y2 = eb.bottom;
           const cl = e.classList;
           if (cl.contains('ace-room-meta') && e.parentNode && e.parentNode.classList && e.parentNode.classList.contains('ace-loft-stats')) continue;
           if (cl.contains('ace-room-name') || cl.contains('ace-room-meta') || cl.contains('ace-room-id')) {
             range.selectNodeContents(e);
             const cb = range.getBoundingClientRect();
             if (cb.width < 1) continue;
-            x1 = Math.max(x1, cb.left); x2 = Math.min(x2, cb.right);   // the text itself, not its stretched box
+            // The text itself (its glyph boxes), not its stretched box or the line-height leading. Clipped to the
+            // element, so a reading wrapped onto the hidden second line of .ace-room-meta adds nothing.
+            x1 = Math.max(x1, cb.left); x2 = Math.min(x2, cb.right);
+            y1 = Math.max(y1, cb.top); y2 = Math.min(y2, cb.bottom);
+            if (y2 - y1 < 1) continue;
             if (cl.contains('ace-room-meta')) {
               // Reserve the widest the readings can get (4-digit CO2, 2-digit headcount, "MODERATE"),
               // so the free area does not change when a number or the band label changes.
@@ -320,15 +339,34 @@ function singleton() {
       }
       rooms[z] = room;
     }
-    L = compute(rooms, rr.width, rr.height, em);
+    // The hallway label ("← HALLWAY · CORRIDOR C-1 →"): pausing figures stand clear of it.
+    const label = [];
+    const hall = plan.querySelector('.ace-hall');
+    if (hall) {
+      const hb = hall.getBoundingClientRect();
+      const spans = hall.querySelectorAll('span');
+      for (let i = 0; i < spans.length; i++) {
+        range.selectNodeContents(spans[i]);
+        const cb = range.getBoundingClientRect();
+        const x1 = Math.max(cb.left, hb.left), x2 = Math.min(cb.right, hb.right);   // the hall clips its label
+        if (cb.width < 1 || cb.height < 1 || x2 - x1 < 1) continue;
+        label.push({ x1: x1 - rr.left, y1: cb.top - rr.top, x2: x2 - rr.left, y2: cb.bottom - rr.top });
+      }
+    }
+    L = compute(rooms, rr.width, rr.height, em, label);
   }
 
   /* -------------------------------------------------------------- layout: pure geometry */
-  function compute(rooms, W, H, em) {
+  function compute(rooms, W, H, em, label) {
     const z = em / 16;
     const base = clamp(27 * z, 20, 36);
-    const MINH = 15;
-    const PAD = 4, GAP = 5;
+    const MINF = 8;                    // smallest drawing; the hit area never goes below 28 x 28 px
+    const PAD = 4;
+    // Clearance between a figure and a text block, most generous first. A tighter gap is used only
+    // where it lets the figures stand larger (a meeting room ~130 px wide has ~19 px between its name
+    // and its readings).
+    const GAPS = [5, 3, 1.5];
+    const GAP_PREF = { 5: 1, 3: 0.97, 1.5: 0.93 };
     // pass 1: what each room could hold
     let fh = base;
     for (const id of ZONE_IDS) {
@@ -339,20 +377,22 @@ function singleton() {
       r.cands = [];
       let best = 0, bestH = 0;
       if (inner.x2 - inner.x1 > 6 && inner.y2 - inner.y1 > 6) {
-        const rects = freeRects(inner, r.obs, GAP, MINH * AR, MINH);
-        for (const rect of rects) for (let c = 1; c <= n; c++) {
-          const h = fitH(rect, n, c);
-          if (h < MINH) continue;
-          const bonus = arrangeBonus(rect, n, c, r.h > 2 * r.w);
-          r.cands.push({ rect, c, h, bonus });
-          const s = Math.min(h, base) * bonus;
-          if (s > best + 1e-6) { best = s; bestH = Math.min(h, base); }
+        for (const g of GAPS) {
+          const rects = freeRects(inner, r.obs, g, MINF * AR, MINF);
+          for (const rect of rects) for (let c = 1; c <= n; c++) {
+            const h = fitH(rect, n, c);
+            if (h < MINF) continue;
+            const bonus = arrangeBonus(rect, n, c, r.h > 2 * r.w);
+            r.cands.push({ rect, c, h, bonus, g });
+            const s = Math.min(h, base) * bonus * GAP_PREF[g];
+            if (s > best + 1e-6) { best = s; bestH = Math.min(h, base); }
+          }
         }
       }
       r.fit = bestH;
       if (bestH > 0) fh = Math.min(fh, bestH);
     }
-    fh = Math.max(MINH, Math.floor(fh * 2) / 2);
+    fh = Math.max(MINF, Math.floor(fh * 2) / 2);
     // The fit depends on how wide the live readings are ("LOW" vs "MODERATE", 999 vs 1000). While the
     // plan geometry is unchanged the size may only shrink, so figures never pulse with the numbers.
     const key = Math.round(W) + '|' + Math.round(H) + '|' + em + '|' + capsSig;
@@ -370,27 +410,37 @@ function singleton() {
         if (cd.h < fh - 0.01) continue;
         const rows = Math.ceil(n / cd.c);
         const roomy = Math.min(cd.rect.w, n * fw * 2.4) * Math.min(cd.rect.h, rows * fh * 1.6);
-        const s = cd.bonus * 1e7 + roomy + cd.rect.x2 * 0.02 + cd.rect.y2 * 0.01;
+        // arrangement first, then the widest clearance from the text, then room to breathe
+        const s = cd.bonus * 1e7 + cd.g * 1e5 + roomy + cd.rect.x2 * 0.02 + cd.rect.y2 * 0.01;
         if (s > score) { score = s; pick = cd; }
       }
       r.cramped = !pick;
+      r.gap = pick ? pick.g : 0;
       let rect, c;
       if (pick) { rect = pick.rect; c = pick.c; }
       else {
-        // No clean space at the minimum size (very narrow plan): use the lower right of the room.
-        const w = Math.max(fw, r.w - 2 * PAD), h = Math.max(fh, r.h - 2 * PAD);
-        rect = { x1: r.w - PAD - w, y1: r.h - PAD - h, x2: r.w - PAD, y2: r.h - PAD, w, h };
-        c = clamp(Math.floor((w + GX) / (fw + GX)), 1, n);
-        if (Math.ceil(n / c) * fh > h) c = n;
+        // Last resort (never seen in the width/zoom sweeps): the largest box clear of text, figures
+        // allowed to overlap one another there but never the text.
+        let bestA = -1;
+        rect = null;
+        for (const q of freeRects({ x1: PAD, y1: PAD, x2: r.w - PAD, y2: r.h - PAD }, r.obs, 0.5, 2, 2)) {
+          const a = Math.min(q.w, n * fw) * Math.min(q.h, fh);
+          if (a > bestA) { bestA = a; rect = q; }
+        }
+        if (!rect) {
+          const w = Math.max(fw, r.w - 2 * PAD), h = Math.max(fh, r.h - 2 * PAD);
+          rect = { x1: r.w - PAD - w, y1: r.h - PAD - h, x2: r.w - PAD, y2: r.h - PAD, w, h };
+        }
+        c = n;
       }
       const rows = Math.ceil(n / c);
       const column = c === 1 && n > 1;
-      const gx = c > 1 ? clamp((rect.w - c * fw) / c, pick ? GX : -fw * 0.5, fw * 0.85) : 0;
+      const gx = c > 1 ? clamp((rect.w - c * fw) / c, pick ? GX : -fw * 0.8, fw * 0.85) : 0;
       const gy = rows > 1 ? clamp((rect.h - rows * fh) / rows, pick ? GY : -fh * 0.6, fh * (column ? 0.5 : 0.3)) : 0;
       const gw = c * fw + (c - 1) * gx, gh = rows * fh + (rows - 1) * gy;
       // Rows are anchored to the room's right side with a nominal text width, not the measured one,
       // so a reading that gets one digit wider does not nudge the people standing next to it.
-      const lead = clamp(0.36 * (rect.x2 - PAD - 100 * z - gw), 0, rect.w - gw);
+      const lead = clamp(0.36 * (rect.x2 - PAD - 100 * z - gw), 0, Math.max(0, rect.w - gw));
       const left = column ? rect.x1 + (rect.w - gw) * 0.5 : rect.x2 - lead - gw;
       const bottom = rect.y2 - (rect.h - gh) * (column ? 0.5 : 0);
       r.slots = [];
@@ -402,11 +452,23 @@ function singleton() {
         const shift = column ? 0 : (c - inRow) * (fw + gx) / 2;   // centre a short upper row
         const cx = left + col * (fw + gx) + fw / 2 + (row > 0 ? shift : 0);
         const feet = bottom - row * (fh + gy) - fh * FOOT;
-        const pt = { x: Math.round(r.x1 + cx), y: Math.round(r.y1 + feet) };
+        // Whole pixels for crisp art, rounded toward the inside of the free box so the clearance holds.
+        const fx = r.x1 + cx, fy = r.y1 + feet;
+        const pt = { x: Math.round(fx), y: Math.floor(fy) };
         r.slots.push(pt);
         P['S:' + id + ':' + i] = pt;
       }
     }
+
+    // Text anywhere on the plan, in plan coordinates: the readings of every room and the hallway label.
+    const text = [];
+    for (const id of ZONE_IDS) {
+      const r = rooms[id];
+      for (const o of r.obs) text.push({ x1: r.x1 + o.x1, y1: r.y1 + o.y1, x2: r.x1 + o.x2, y2: r.y1 + o.y2 });
+    }
+    for (const o of label || []) text.push(o);
+    const boxAt = (x, y) => ({ x1: x - fw / 2, x2: x + fw / 2, y1: y - fh * (1 - FOOT), y2: y + fh * FOOT });
+    const clearAt = (x, y, g) => { const b = boxAt(x, y); for (const o of text) if (hits(b, o, g)) return false; return true; };
 
     // gutter lines
     const o1 = rooms.office_1, o2 = rooms.office_2, o3 = rooms.office_3, o4 = rooms.office_4, o5 = rooms.office_5, o6 = rooms.office_6;
@@ -418,7 +480,40 @@ function singleton() {
     const yHall = clamp(mid(bandTop, bandBot) + fh * 0.2, bandTop + 2, bandBot - 2);
     const xM12 = mid(m1.x2, m2.x1), xM23 = mid(m2.x2, m3.x1), xM45 = mid(m4.x2, m5.x1), xM56 = mid(m5.x2, m6.x1);
     const xC2 = mid(o5.x2, o6.x1), yLG = mid(lf.y2, Math.min(m1.y1, m2.y1, m3.y1));
-    const hall = { x1: xV1, x2: xV2, y1: bandTop, y2: bandBot, y: yHall };
+
+    // Hallway pause spots: on the walking line (or, failing that, on the lower edge of the hallway), only
+    // where a standing figure covers neither the hallway label nor the readings of the rooms around it.
+    let spotY = yHall, spotX = null;
+    const lo = xV1 + fw / 2 + 2, hi = xV2 - fw / 2 - 2;
+    // ... nor anybody standing in a room slot next to the hallway
+    const seated = [];
+    for (const id of ZONE_IDS) for (const s of rooms[id].slots) seated.push(boxAt(s.x, s.y));
+    for (const y of [yHall, clamp(bandBot - fh * FOOT - 1, yHall, bandBot)]) {
+      const b0 = boxAt(0, y);
+      const blocked = [];
+      for (const o of text.concat(seated)) if (o.y1 - 2 < b0.y2 && o.y2 + 2 > b0.y1) blocked.push([o.x1 - fw / 2 - 2, o.x2 + fw / 2 + 2]);
+      blocked.sort((a, b) => a[0] - b[0]);
+      const free = [];
+      let at = lo;
+      for (const [a, b] of blocked) { if (a > at) free.push([at, Math.min(a, hi)]); at = Math.max(at, b); if (at >= hi) break; }
+      if (at < hi) free.push([at, hi]);
+      const cand = [];
+      for (const [a, b] of free) {
+        if (b < a) continue;
+        const k = Math.floor((b - a) / (fw + 4)) + 1;
+        for (let i = 0; i < k; i++) cand.push(k === 1 ? (a + b) / 2 : a + (b - a) * i / (k - 1));
+      }
+      if (cand.length >= 2) {
+        spotY = y;
+        spotX = [];
+        for (let i = 0; i < HALL_SPOTS; i++) spotX.push(cand[cand.length >= HALL_SPOTS ? Math.round(i * (cand.length - 1) / (HALL_SPOTS - 1)) : i % cand.length]);
+        spotX.sort((a, b) => a - b);
+        break;
+      }
+    }
+    const hallClear = !!spotX;
+    if (!spotX) { spotX = []; for (let i = 0; i < HALL_SPOTS; i++) spotX.push(xV1 + (xV2 - xV1) * (i + 0.5) / HALL_SPOTS); }
+    const hall = { x1: xV1, x2: xV2, y1: bandTop, y2: bandBot, y: yHall, py: spotY, clear: hallClear, label: label || [] };
 
     const N = (k, x, y) => { P[k] = { x, y }; return k; };
     const adj = {};
@@ -436,13 +531,16 @@ function singleton() {
     const V1 = ['j:V1H1', 'j:V1H2', N('j:V1HL', xV1, yHall)];
     const V2 = ['j:V2H1', 'j:V2H2', N('j:V2HL', xV2, yHall)];
     const HL = ['j:V1HL', 'j:V2HL', N('j:M12HL', xM12, yHall), N('j:M23HL', xM23, yHall), N('j:M45HL', xM45, yHall), N('j:M56HL', xM56, yHall)];
-    for (let i = 0; i < HALL_SPOTS; i++) HL.push(N('p:' + i, xV1 + (xV2 - xV1) * (i + 0.5) / HALL_SPOTS, yHall));
+    // A pause spot is a leaf off the walking line (linked to the line's nodes either side of it): nobody
+    // walks through a person standing there, and walkers never follow spot positions, which move with the label.
+    for (let i = 0; i < HALL_SPOTS; i++) N('p:' + i, spotX[i], spotY);
     N('j:M23LG', xM23, yLG);
 
     const doorLen = clamp(Math.round(fh * 0.6), 12, 22);
+    const doors = {};
     for (const id of ZONE_IDS) {
       const r = rooms[id], d = DOORS[id];
-      let dx, dy, gxp, gyp, line, axis;
+      let dx, dy, gxp, gyp, line;
       if (id === 'loft') { dx = clamp(xM23, r.x1 + doorLen, r.x2 - doorLen); dy = r.y2; gxp = dx; gyp = yLG; }
       else if (d.side === 'b' && id.indexOf('office') === 0) { dx = r.x1 + r.w * d.f; dy = r.y2; gxp = dx; gyp = yH1; line = H1; }
       else if (d.side === 't' && id.indexOf('office') === 0) { dx = r.x1 + r.w * d.f; dy = r.y1; gxp = dx; gyp = yH2; line = H2; }
@@ -450,12 +548,27 @@ function singleton() {
       else if (d.side === 'l') { dx = r.x1; dy = clamp(yHall - fh * 0.2, r.y1 + doorLen, r.y2 - doorLen); gxp = xV2; gyp = dy; line = V2; }
       else if (d.side === 'b') { dx = r.x1 + r.w * d.f; dy = r.y2; gxp = dx; gyp = yHall; line = HL; }
       else { dx = r.x1 + r.w * d.f; dy = r.y1; gxp = dx; gyp = yHall; line = HL; }
-      r.door = { x: dx, y: dy, side: d.side, len: doorLen };
+      r.door = doors[id] = { x: dx, y: dy, side: d.side, len: doorLen };
       N('D:' + id, dx, dy);
       N('g:' + id, gxp, gyp);
       if (line) line.push('g:' + id);
     }
+    // the loft's second door, onto the office corridor
+    {
+      const dx = clamp(mid(lf.x1, lf.x2), lf.x1 + doorLen, lf.x2 - doorLen);
+      doors[LOFT_TOP] = { x: dx, y: lf.y1, side: 't', len: doorLen };
+      N('D:' + LOFT_TOP, dx, lf.y1);
+      N('g:' + LOFT_TOP, dx, yH1);
+      H1.push('g:' + LOFT_TOP);
+      link('D:' + LOFT_TOP, 'g:' + LOFT_TOP);
+    }
     chain(H1, 'x'); chain(H2, 'x'); chain(V1, 'y'); chain(V2, 'y'); chain(HL, 'x');
+    for (let i = 0; i < HALL_SPOTS; i++) {
+      const x = spotX[i];
+      let k = 0;
+      while (k < HL.length - 2 && P[HL[k + 1]].x <= x) k++;
+      link('p:' + i, HL[k]); link('p:' + i, HL[k + 1]);
+    }
     link('j:M23HL', 'j:M23LG'); link('j:M23LG', 'g:loft');
     link('j:M45HL', 'j:M45H2'); link('j:M56HL', 'j:M56H2');
     N('E', xC2, H + 1); N('X', xC2, H + 6 + fh * 0.5);
@@ -465,10 +578,20 @@ function singleton() {
       const n = rooms[id].cap;
       for (let i = 0; i < n; i++) {
         link('S:' + id + ':' + i, 'D:' + id);
+        if (id === 'loft') link('S:' + id + ':' + i, 'D:' + LOFT_TOP);
         for (let j = i + 1; j < n; j++) link('S:' + id + ':' + i, 'S:' + id + ':' + j);
       }
     }
-    return { W, H, em, fh, fw, rooms, P, adj, hall, entrance: P.E };
+    // Corridor points where a walker with time to spare may stand and wait without covering any text.
+    const clear = {};
+    for (const k in P) {
+      const c0 = k.charCodeAt(0);
+      if ((c0 === 103 || c0 === 106) && k.charCodeAt(1) === 58) {   // g: j:
+        const b = boxAt(P[k].x, P[k].y);
+        clear[k] = clearAt(P[k].x, P[k].y, 1.5) && !seated.some((s) => hits(b, s, 1));
+      }
+    }
+    return { W, H, em, fh, fw, rooms, P, adj, hall, doors, clear, entrance: P.E };
   }
 
   /* -------------------------------------------------------------- layout: DOM writes only */
@@ -484,13 +607,17 @@ function singleton() {
     setVar(root, '--ppl-hit-w', hitW + 'px');
     setVar(root, '--ppl-hit-h', hitH + 'px');
     setVar(root, '--ppl-foot', (L.fh * FOOT).toFixed(2) + 'px');
-    for (const z of ZONE_IDS) {
-      const r = L.rooms[z], d = r.door, el = doorEls[z];
+    for (const k in L.doors) {
+      const d = L.doors[k], el = doorEls[k];
+      if (!el) continue;
       const horiz = d.side === 'b' || d.side === 't';
       const w = horiz ? d.len : 5, h = horiz ? 5 : d.len;
       const s = 'translate3d(' + Math.round(d.x - w / 2) + 'px,' + Math.round(d.y - h / 2) + 'px,0)';
       if (el.style.transform !== s) el.style.transform = s;
       setVar(el, 'width', w + 'px'); setVar(el, 'height', h + 'px');
+    }
+    for (const z of ZONE_IDS) {
+      const r = L.rooms[z];
       const c = cues[z];
       const cs = 'translate3d(' + r.x1.toFixed(1) + 'px,' + r.y1.toFixed(1) + 'px,0)';
       if (c.style.transform !== cs) c.style.transform = cs;
@@ -546,8 +673,8 @@ function singleton() {
       if (done[u]) continue;
       done[u] = true;
       if (u === dest) break;
-      // slots are leaves: never walk through somebody else's slot
-      if (u.charCodeAt(0) === 83 && u !== start && !(typeof start === 'object' && (u === start.a || u === start.b))) continue;
+      // slots and hallway pause spots are leaves: never walk through somebody standing there
+      if ((u.charCodeAt(0) === 83 || u.charCodeAt(0) === 112) && u !== start && !(typeof start === 'object' && (u === start.a || u === start.b))) continue;
       const nb = L.adj[u] || [];
       for (let i = 0; i < nb.length; i++) {
         const v = nb[i][0], nd = D[u] + nb[i][1];
@@ -576,6 +703,7 @@ function singleton() {
       d -= left;
       if (r.i >= r.pts.length - 2) { arrive(f, now); return; }
       r.i += 1; r.t = 0;
+      if (f.hold === r.i) return;          // early: stop at the waiting point outside the door
     }
   }
   function arrive(f, now) {
@@ -583,14 +711,76 @@ function singleton() {
     f.at = r.pts[r.pts.length - 1];
     f.route = null;
     f.dir = 'f';
+    f.due = 0; f.hold = -1; f.waiting = false;
+    f.arrivedAt = now;
     if (f.removed) { setOut(f, true); f.killAt = now + 240; }
   }
-  function speedFor(len, eta, kind) {
+  // Untimed walks (to a hallway spot, back after a refused drop, out of the building).
+  function speedFor(kind) {
     const k = clamp((L ? L.fh : 30) / 30, 0.75, 1.35);
-    if (kind === 'exit') return 122 * k;
-    if (!(eta > 0)) return 100 * k;
-    const T = Math.max(0.5, eta * stepMs / 1000 - 0.35);
-    return clamp(len / T, 54 * k, 185 * k);
+    return kind === 'exit' ? 122 * k : 100 * k;
+  }
+  function remaining(r) {
+    let s = segLen(r, r.i) * (1 - r.t);
+    for (let i = r.i + 1; i < r.pts.length - 1; i++) s += segLen(r, i);
+    return s;
+  }
+  // The last corridor point before the destination door where a person can stand without covering text,
+  // a seated person or anybody already standing there (a pauser, another early walker).
+  function standingNear(p, self) {
+    let hit = false;
+    figs.forEach((g) => {
+      if (hit || g === self || g.removed || g.out) return;
+      // where g stands now, or the point g is on its way to wait at (reserved)
+      const q = g.route ? (g.hold >= 0 ? L.P[g.route.pts[g.hold]] : null) : posOf(g);
+      if (q && Math.abs(q.x - p.x) < L.fw + 2 && Math.abs(q.y - p.y) < L.fh + 2) hit = true;
+    });
+    return hit;
+  }
+  function holdIndex(r, f) {
+    for (let i = r.pts.length - 2; i >= 1; i--) {
+      const k = r.pts[i];
+      if (typeof k === 'string' && L.clear[k] && (f.hold === i || !standingNear(L.P[k], f))) return i;
+    }
+    return -1;
+  }
+  // Over the hallway label a walker keeps to the top pace, so the label is covered only briefly.
+  function onLabel(f) {
+    const p = posOf(f);
+    if (!p || !L.hall.label.length) return false;
+    const b = { x1: p.x - L.fw / 2, x2: p.x + L.fw / 2, y1: p.y - L.fh * (1 - FOOT), y2: p.y + L.fh * FOOT };
+    for (const o of L.hall.label) if (hits(b, o, 0)) return true;
+    return false;
+  }
+  // Timed walks: the pace that ends the walk at f.due, the moment the engine moves the person into the
+  // room (and the headcount rises). Sets f.hold to the index of the point to wait at when early.
+  function pace(f, now) {
+    const r = f.route;
+    const fh = L.fh;
+    const vmax = Math.max(V_MAX * fh, V_MAX_PX);
+    const fast = onLabel(f);
+    if (!f.due) { f.hold = -1; return fast ? Math.max(f.speed, vmax) : f.speed; }
+    const vnorm = V_NORM * fh, vmin = V_MIN * fh;
+    const tl = (f.due - now) / 1000;
+    if (tl <= 0.02 || fast) return vmax;
+    const v = remaining(r) / tl;
+    // Early: walk at the normal pace and wait outside the door (at a clear point) rather than dawdle.
+    if (v < vnorm) {
+      const hi = holdIndex(r, f);
+      if (hi >= 0 && (r.i < hi || (r.i === hi && r.t === 0))) { f.hold = hi; return vnorm; }
+    }
+    f.hold = -1;
+    return v >= vmin ? Math.min(v, vmax) : v;   // nowhere clear to wait: stroll slowly instead
+  }
+  function setStride(f, v) {
+    // longer strides when hurrying, so a brisk walk never looks like gliding
+    const fh = L ? L.fh : 27;
+    const stride = fh * clamp(1.75 + (v / fh - 4) * 0.12, 1.75, 2.6);
+    const sec = clamp(stride / Math.max(1, v), 0.2, 0.9);
+    if (f.wkv && Math.abs(sec - f.wkv) / f.wkv < 0.12) return;
+    f.wkv = sec;
+    const wk = sec.toFixed(2) + 's';
+    if (f.wk !== wk) { f.wk = wk; f.node.style.setProperty('--wk', wk); }
   }
 
   /* -------------------------------------------------------------- people */
@@ -611,6 +801,12 @@ function singleton() {
     for (let i = 0; i < HALL_SPOTS; i++) {
       if (hallUse[i] !== undefined && hallUse[i] !== f.id) continue;
       const q = L ? L.P['p:' + i] : null;
+      if (q) {
+        // a narrow hallway repeats spots: never stand on (or against) somebody already pausing
+        let near = false;
+        for (const j in hallUse) { const o = L.P['p:' + j]; if (hallUse[j] !== f.id && o && Math.abs(o.x - q.x) < L.fw + 2) near = true; }
+        if (near) continue;
+      }
       // spread out from the middle of the hallway when the figure has no position yet
       const d = here && q ? Math.abs(q.x - here.x) : Math.abs(i - (HALL_SPOTS - 1) / 2) + ((f.id * 7) % HALL_SPOTS) * 0.01;
       if (d < bd) { bd = d; best = i; }
@@ -647,12 +843,16 @@ function singleton() {
     f.target = tgt;
     if (wasHall && tgt.kind !== 'hall') freeHall(f);
     f.jump = null;
+    f.hold = -1; f.waiting = false;
+    // A walk to a reserved slot is timed: it ends when the engine counts the person in the room.
+    f.due = tgt.kind === 'slot' && eta > 0 ? now + eta * stepMs : 0;
+    f.eta = f.due ? eta : 0;
     if (!L) { f.route = null; f.at = tgt.key; return; }
     if (reduced()) {
-      // no walking: fade out here, fade in there
+      // no walking: fade out here, fade in there (when the room's headcount rises)
       f.route = null;
       setOut(f, true);
-      f.jump = { when: now + 190, at: tgt.key, kill: tgt.kind === 'exit' };
+      f.jump = { when: f.due ? Math.max(now + 190, f.due - 100) : now + 190, at: tgt.key, kill: tgt.kind === 'exit' };
       return;
     }
     const r = planRoute(locOf(f), tgt.key);
@@ -664,11 +864,11 @@ function singleton() {
       return;
     }
     f.route = r;
-    f.speed = speedFor(r.len, eta, tgt.kind);
+    f.speed = speedFor(tgt.kind);
     f.startAt = Math.max(f.startAt || 0, startAt || 0, 0);
     if (!(f.startAt > now)) f.startAt = 0;
-    const wk = clamp(1.75 * L.fh / f.speed, 0.34, 0.64).toFixed(2) + 's';
-    if (f.wk !== wk) { f.wk = wk; f.node.style.setProperty('--wk', wk); }
+    f.wkv = 0;
+    setStride(f, f.due ? pace(f, Math.max(now, f.startAt)) : f.speed);
   }
 
   function addFig(p, now, first) {
@@ -680,6 +880,7 @@ function singleton() {
       id: p.id, node, target: null, at: 'X', route: null, speed: 100, startAt: 0, hall: -1,
       out: true, attrs: {}, tr: '', z: -1, x: 0, y: 0, dir: 'f', held: false, off: null, pending: null,
       removed: false, killAt: 0, jump: null, fadeInAt: 0, shakeUntil: 0, hopUntil: 0, wk: '',
+      due: 0, eta: 0, hold: -1, waiting: false, wkv: 0, arrivedAt: 0,
     };
     figs.set(p.id, f);
     const walker = p.zone === 'corridor' && !!p.to;
@@ -706,6 +907,11 @@ function singleton() {
       f.target = tgt;
       f.at = tgt.key;
       f.fadeInAt = now + 30;
+      if (walker && p.eta > 0) {
+        // reduced motion: on the way, so not drawn until the room counts them
+        f.due = now + p.eta * stepMs; f.eta = p.eta;
+        f.fadeInAt = Math.max(now + 30, f.due - 100);
+      }
     }
     root.appendChild(node);
     live.nodes += 1;
@@ -764,13 +970,14 @@ function singleton() {
     if (ok && dirty) measure();
     const people = Array.isArray(d.people) ? d.people : [];
     const seenNow = {};
+    const fresh = [];
     for (let i = 0; i < people.length; i++) {
       const p = people[i];
       if (!p || p.id === undefined || p.id === null) continue;
       seenNow[p.id] = 1;
       let f = figs.get(p.id);
       if (f && f.removed) continue;                 // ids are never reused; a leaver keeps leaving
-      if (!f) { addFig(p, now, firstSync); continue; }
+      if (!f) { fresh.push(p); continue; }
       const tgt = targetOf(p, f);
       if (f.pending) {
         // an optimistic drop is waiting for its answer
@@ -783,7 +990,30 @@ function singleton() {
         }
       }
       if (!f.target || tgt.key !== f.target.key) retarget(f, tgt, p.eta, now, 0);
+      else if (f.due) {
+        // Same walk, fresher clock: each step's payload says how many steps are left (rerun timing jitters,
+        // a tab in the background drops frames). Once the engine has them in the room, finish now.
+        let due = f.due;
+        if (p.zone === 'corridor' && p.to && p.eta > 0) { if (p.eta !== f.eta) { f.eta = p.eta; due = now + p.eta * stepMs; } }
+        else if (p.zone !== 'corridor') { due = Math.min(due, now); f.eta = 0; }
+        if (due !== f.due) {
+          f.due = due;
+          if (f.jump && !f.jump.kill) f.jump.when = Math.max(now + 30, due - 100);
+          else if (f.fadeInAt && !f.route) f.fadeInAt = Math.max(now + 30, due - 100);
+        }
+      }
     }
+    // New people enter one by one, the one with the fastest pace first, so nobody has to overtake on
+    // the shared way in from the entrance.
+    const paceOf = (p) => {
+      if (!L || p.zone !== 'corridor' || !p.to || !(p.eta > 0)) return 0;
+      const r = planRoute('X', slotKey(p.to, p.to_slot));
+      return r ? r.len / p.eta : 0;
+    };
+    const paces = new Map();
+    for (const p of fresh) paces.set(p, paceOf(p));
+    fresh.sort((a, b) => paces.get(b) - paces.get(a) || a.id - b.id);
+    for (let i = 0; i < fresh.length; i++) addFig(fresh[i], now, firstSync);
     figs.forEach((f) => { if (!seenNow[f.id] && !f.removed) leave(f, now); });
     mem.seen = seenNow;
     firstSync = false;
@@ -807,7 +1037,7 @@ function singleton() {
     const tr = 'translate3d(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px,0)';
     if (tr !== f.tr) { f.tr = tr; f.node.style.transform = tr; }
     const r = f.route;
-    const walking = !!r && !(f.startAt > now) && !f.held;
+    const walking = !!r && !(f.startAt > now) && !f.held && !f.waiting;
     let room = '';
     if (dragging || f.off) room = '';
     else if (r) room = walking || !f.out ? r.rooms[r.i] : '';
@@ -849,7 +1079,11 @@ function singleton() {
         f.startAt = 0;
         const last = f.route.i >= f.route.pts.length - 2;
         if (f.removed && last) setOut(f, true); else if (f.out && !f.jump) setOut(f, false);
-        advance(f, f.speed * dt / 1000, now);
+        const v = pace(f, now);
+        const r = f.route;
+        const wait = f.hold === r.i && r.t === 0;
+        if (wait !== f.waiting) { f.waiting = wait; if (wait) f.dir = 'f'; }
+        if (!wait) { setStride(f, v); advance(f, v * dt / 1000, now); }
         moved = true;
       }
       busy = true;
@@ -1082,7 +1316,7 @@ function singleton() {
           const key = 'S:' + zone + ':' + st.slot;
           if (f.target && f.target.kind === 'hall') freeHall(f);
           f.target = { kind: 'slot', zone, slot: st.slot, key };
-          f.route = null; f.jump = null; f.startAt = 0;
+          f.route = null; f.jump = null; f.startAt = 0; f.due = 0; f.hold = -1; f.waiting = false;
           f.at = key; f.dir = 'f';
           f.pending = { zone, slot: st.slot, t0: now, n: 0 };
           const p = pos(key);
@@ -1137,15 +1371,17 @@ function singleton() {
           target: f.target ? f.target.key : null, moving: !!f.route, held: f.held, pending: !!f.pending,
           removed: f.removed, out: f.out, at: typeof f.at === 'string' ? f.at : 'mid',
           route: f.route ? f.route.pts.map((k) => (typeof k === 'string' ? k : '~' + k.a + '|' + k.b)) : null,
-          seg: f.route ? f.route.i : -1,
+          seg: f.route ? f.route.i : -1, wait: !!f.waiting, due: f.due || 0, arrivedAt: f.arrivedAt || 0,
         });
       });
       if (L) {
         for (const z of ZONE_IDS) {
           const r = L.rooms[z];
-          out.rooms[z] = { x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2, cap: r.cap, slots: r.slots, cramped: r.cramped, door: r.door, fit: r.fit };
+          out.rooms[z] = { x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2, cap: r.cap, slots: r.slots, cramped: r.cramped, door: r.door, fit: r.fit, gap: r.gap };
         }
         out.nodes = L.P;
+        out.doors = L.doors;
+        out.clear = L.clear;
       }
       return out;
     },

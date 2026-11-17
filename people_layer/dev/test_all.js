@@ -130,16 +130,73 @@ async function tWalks(browser) {
   await ctx.close();
 }
 
+/* Arrival is timed to the engine: a walk to a reserved slot ends eta * step_ms after the departure payload
+ * (when the engine counts the person in the room), within +-300 ms. The routes are the longest the engine
+ * can give for each eta (its own eta rule, people_sim._eta_from), from a room, from the hallway and from the
+ * entrance, measured on the layer's own route graph. Payloads arrive every 2 s with eta counting down. */
+const ZXY = { office_1: [2.5, 1], office_2: [6.5, 1], office_3: [1, 3.5], office_4: [8, 3.5], office_5: [2.5, 6], office_6: [6.5, 6], loft: [4.5, 2], meeting_room_1: [2.5, 3], meeting_room_2: [4.5, 3], meeting_room_3: [6.5, 3], meeting_room_4: [2.5, 5], meeting_room_5: [4.5, 5], meeting_room_6: [6.5, 5] };
+const engineEta = (a, b) => { const d = Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]); return d <= 3 ? 1 : d <= 6 ? 2 : 3; };
+async function longestRoutes(page) {
+  // route length of every (origin kind, destination, eta) the engine can produce, on the current layout
+  return page.evaluate(({ ZXY, ENT, HALL }) => {
+    const eta = (a, b) => { const d = Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]); return d <= 3 ? 1 : d <= 6 ? 2 : 3; };
+    const cap = (z) => (z.startsWith('office') ? 2 : 3);
+    const Z = Object.keys(ZXY); let id = 5000; const best = {};
+    const len = (route) => { const d = __acePeople.debug(); let L = 0; for (let i = 0; i < route.length - 1; i++) { const a = d.nodes[route[i]], b = d.nodes[route[i + 1]]; if (a && b) L += Math.hypot(a.x - b.x, a.y - b.y); } return L; };
+    const pay = (pp) => H.render(H.payload(pp, ++H.tick));
+    for (const from of [...Z, 'entrance', 'hallway']) for (const to of Z) {
+      if (from === to) continue;
+      const e = eta(from === 'entrance' ? ENT : from === 'hallway' ? HALL : ZXY[from], ZXY[to]);
+      const kind = from === 'entrance' || from === 'hallway' ? from : 'room';
+      for (let s1 = 0; s1 < (kind === 'room' ? cap(from) : 1); s1++) for (let s2 = 0; s2 < cap(to); s2++) {
+        const i = id++;
+        if (kind === 'entrance') pay([{ id: i, zone: 'corridor', slot: -1, to, to_slot: s2, eta: e }]);
+        else if (kind === 'hallway') { pay([{ id: i, zone: 'corridor', slot: -1, to: null, to_slot: -1, eta: 0 }]); pay([{ id: i, zone: 'corridor', slot: -1, to, to_slot: s2, eta: e }]); }
+        else { pay([{ id: i, zone: from, slot: s1 }]); pay([{ id: i, zone: 'corridor', slot: -1, to, to_slot: s2, eta: e }]); }
+        const f = __acePeople.debug().figs.find(x => x.id === i);
+        if (!f || !f.route) continue;
+        const k = kind + ':' + e, l = len(f.route);
+        if (!best[k] || l > best[k].len) best[k] = { kind, eta: e, from, to, s1, s2, len: l };
+      }
+    }
+    H.render(H.payload([], ++H.tick));
+    return { best, fh: __acePeople.debug().fh, plan: document.querySelector('.st-key-bp_plan').getBoundingClientRect().width };
+  }, { ZXY, ENT: [4.5, 6.6], HALL: [4.5, 4.0] });
+}
 async function tTiming(browser) {
   cur = 'arrival time follows eta';
-  const { ctx, page } = await open({ browser });
-  for (const [to, eta] of [['meeting_room_2', 1], ['office_2', 2], ['office_6', 3]]) {
-    await render(page, [P(1, to === 'meeting_room_2' ? 'meeting_room_1' : 'office_1', 0)], 1); await settle(page);
-    const t0 = Date.now(); await render(page, [W(1, to, 0, eta)], 2); await settle(page, 20000);
-    const ms = Date.now() - t0; info('to ' + to + ' eta ' + eta + ' (' + eta * 2000 + ' ms): arrived after ' + ms + ' ms');
-    ok(ms > 600 && ms < eta * 2000 + 4500, 'eta ' + eta + ' walk takes a natural time', ms);
+  for (const [label, opts] of [['harness 1600 (plan 817)', {}], ['1920 no side panel (plan ~1590)', { w: 1920, noside: true }], ['phone 390', { phone: true }]]) {
+    const { ctx, page, errors } = await open(Object.assign({ browser }, opts));
+    const lr = await longestRoutes(page);
+    await settle(page, 20000); await page.evaluate(() => { H.unmount(); H.buildView(); });
+    const cases = Object.values(lr.best).sort((a, b) => a.eta - b.eta || a.kind.localeCompare(b.kind));
+    const vmax = Math.max(11 * lr.fh, 190);
+    // all walks of one eta start together (one payload), then the engine's countdown payloads every 2 s
+    for (const e of [1, 2, 3]) {
+      const cs = cases.filter(c => c.eta === e); if (!cs.length) continue;
+      const start = cs.map((c, i) => c.kind === 'room' ? P(101 + i, c.from, c.s1) : c.kind === 'hallway' ? { id: 101 + i, zone: 'corridor', slot: -1, to: null, to_slot: -1, eta: 0 } : null).filter(Boolean);
+      await page.evaluate(() => { H.unmount(); H.buildView(); });
+      await render(page, start, 1); await settle(page, 20000);
+      const walk = (left) => cs.map((c, i) => ({ id: (c.kind === 'entrance' ? 201 : 101) + i, zone: 'corridor', slot: -1, to: c.to, to_slot: c.s2, eta: left }));
+      const t0 = await page.evaluate((pp) => { H.render(H.payload(pp, 10)); return performance.now(); }, walk(e));
+      for (let k = 1; k <= e; k++) {
+        await page.evaluate(([t0, k]) => new Promise(r => setTimeout(r, Math.max(0, t0 + k * 2000 - performance.now()))), [t0, k]);
+        await page.evaluate((pp) => H.render(H.payload(pp, 10 + 1)), k < e ? walk(e - k) : cs.map((c, i) => P((c.kind === 'entrance' ? 201 : 101) + i, c.to, c.s2)));
+      }
+      const d = await settle(page, 15000);
+      cs.forEach((c, i) => {
+        const f = d.figs.find(x => x.id === (c.kind === 'entrance' ? 201 : 101) + i);
+        const dev = f.arrivedAt - t0 - e * 2000;
+        const need = c.len / (e * 2);
+        info(label + ': eta ' + e + ' ' + c.kind + ' ' + c.from + ' -> ' + c.to + ' ' + Math.round(c.len) + ' px (needs ' + Math.round(need) + ' px/s = ' + (need / lr.fh).toFixed(1) + ' fh/s; cap ' + Math.round(vmax) + '): arrived ' + (dev >= 0 ? '+' : '') + Math.round(dev) + ' ms');
+        if (need <= vmax * 0.97) ok(Math.abs(dev) <= 300, label + ': eta ' + e + ' longest ' + c.kind + ' route arrives within 300 ms of eta x 2 s', Math.round(dev));
+        else ok(dev > -300 && dev <= (c.len / vmax - e * 2) * 1000 + 300, label + ': eta ' + e + ' ' + c.kind + ' route longer than a brisk walk allows: as early as possible at the top pace', [Math.round(dev), Math.round(need)]);
+        ok(f.at === 'S:' + c.to + ':' + c.s2, label + ': eta ' + e + ' ' + c.kind + ' walker reached its slot');
+      });
+    }
+    ok(errors.length === 0, label + ': no console errors', errors);
+    await ctx.close();
   }
-  await ctx.close();
 }
 
 async function tAddRemove(browser) {
@@ -411,6 +468,103 @@ async function tOverlap(browser) {
   await ctx.close();
 }
 
+/* The full layout sweep: plan width (--bp-w 40..100 % in 2 % steps) x window (390 phone, 768, 1024, 1440,
+ * 1920 without the harness side panel, so plan widths run from ~320 to ~1600 px) x zoom 70/100/130 x
+ * population 0/1/12/24/33 (12 and 24 include two hallway pausers) x both themes, plus the widest readings
+ * (4-digit CO2, 2-digit headcount, MODERATE) at 33. Every standing figure is checked against the real
+ * measured text boxes (dev/overlap_check.js). PPL_SWEEP=quick runs every 3rd width. */
+const { SCAN } = require('./overlap_check');
+const ZORDER = ['meeting_room_1', 'office_1', 'meeting_room_5', 'loft', 'office_4', 'meeting_room_3', 'office_6', 'meeting_room_2', 'office_3', 'meeting_room_6', 'office_2', 'meeting_room_4', 'office_5'];
+function popSet(n) {
+  const slots = []; const caps = (z) => (z.startsWith('office') ? 2 : 3);
+  for (let s = 0; s < 3; s++) ZORDER.forEach(z => { if (s < caps(z)) slots.push([z, s]); });
+  const pausers = n === 12 || n === 24 ? 2 : 0;
+  const out = slots.slice(0, n - pausers).map(([z, s], i) => P(i + 1, z, s));
+  for (let i = 0; i < pausers; i++) out.push({ id: n - pausers + i + 1, zone: 'corridor', slot: -1, to: null, to_slot: -1, eta: 0 });
+  return out;
+}
+async function tSweep(browser) {
+  cur = 'layout sweep: figures never cover text';
+  const quick = process.env.PPL_SWEEP === 'quick';
+  const windows = [['390', { phone: true }], ['768', { w: 768, noside: true }], ['1024', { w: 1024, noside: true }], ['1440', { w: 1440, noside: true }], ['1920', { w: 1920, noside: true }]];
+  let layouts = 0, scans = 0, figsChecked = 0, pausersChecked = 0; const bad = []; const fhs = {}; let minPlan = 1e9, maxPlan = 0, minFh = 1e9;
+  for (const theme of ['dark', 'light']) for (const [wname, wopts] of windows) {
+    const { ctx, page, errors } = await open(Object.assign({ browser, theme }, wopts));
+    for (const zoom of [0.7, 1, 1.3]) {
+      await page.evaluate((z) => H.setZoom(z), zoom);
+      for (let w = 40; w <= 100; w += quick ? 6 : 2) {
+        await page.evaluate((w) => H.setW(w), w);
+        layouts++;
+        for (const [n, wide] of [[0, false], [1, false], [12, false], [24, false], [33, false], [33, true]]) {
+          const people = popSet(n);
+          await page.evaluate(([pp, wide]) => { H.wide = wide; H.unmount(); H.buildView(); H.people = pp; H.tick++; H.render(); }, [people, wide]);
+          await page.evaluate((n) => new Promise(r => { const t0 = performance.now(); const tick = () => { const d = __acePeople && __acePeople.debug(); if ((d && d.ready && d.figs.filter(f => !f.out).length === n) || performance.now() - t0 > 1000) r(); else requestAnimationFrame(tick); }; requestAnimationFrame(() => requestAnimationFrame(tick)); }), n);
+          const r = await page.evaluate(SCAN); scans++;
+          const label = theme + ' ' + wname + ' z' + Math.round(zoom * 100) + ' w' + w + '% plan ' + r.planW + ' pop ' + n + (wide ? ' wide' : '');
+          figsChecked += r.idle; pausersChecked += n === 12 || n === 24 ? 2 : 0;
+          minPlan = Math.min(minPlan, r.planW); maxPlan = Math.max(maxPlan, r.planW);
+          if (n) { minFh = Math.min(minFh, r.fh); fhs[r.fh] = (fhs[r.fh] || 0) + 1; }
+          const probs = [];
+          if (r.textHits.length) probs.push('text ' + r.textHits.slice(0, 3).join('; '));
+          if (r.hallHits.length) probs.push('hall label ' + r.hallHits.slice(0, 2).join('; '));
+          if (r.figHits.length) probs.push('figs ' + r.figHits.slice(0, 3).join(','));
+          if (r.outside.length) probs.push('outside ' + r.outside.slice(0, 3).join(','));
+          if (r.cramped.length) probs.push('cramped ' + r.cramped.join('/'));
+          if (r.idle !== n) probs.push('drawn ' + r.idle + ' of ' + n);
+          if (n && (r.minHit[0] < 27.9 || r.minHit[1] < 27.9)) probs.push('hit ' + r.minHit.map(v => v.toFixed(2)).join('x'));
+          if (probs.length) bad.push(label + ': ' + probs.join(' | '));
+        }
+      }
+    }
+    ok(errors.length === 0, theme + ' ' + wname + ': no console errors', errors.slice(0, 3));
+    await ctx.close();
+  }
+  info(layouts + ' layouts (plan ' + minPlan + '..' + maxPlan + ' px), ' + scans + ' scans, ' + figsChecked + ' standing figures checked (' + pausersChecked + ' hallway pausers); figure heights seen ' + Object.keys(fhs).sort((a, b) => a - b).join('/') + ' px');
+  info('problems: ' + bad.length + (bad.length ? ' e.g. ' + bad.slice(0, 5).join(' || ') : ''));
+  ok(minPlan < 340 && maxPlan > 1550, 'sweep covers plan widths ~330..1600 px', [minPlan, maxPlan]);
+  ok(bad.length === 0, 'no figure covers text, the hallway label or another figure; none outside its room; no cramped room; hit area >= 28x28, in every scan', bad.slice(0, 8));
+  ok(minFh >= 14, 'figures never shrink below 14 px drawing height (smallest ' + minFh + ')', minFh);
+}
+
+/* Hallway label: pausers and early walkers waiting outside a door never stand on text; walkers only
+ * pass over the label, at walking pace, never stopping on it. Sampled every frame with dev/overlap_check. */
+async function tHallLabel(browser) {
+  cur = 'hallway label and waiting walkers';
+  for (const opts of [{}, { phone: true }, { w: 1024, noside: true, theme: 'light' }]) {
+    const { ctx, page, errors } = await open(Object.assign({ browser }, opts));
+    const tag = opts.phone ? 'phone' : opts.w ? '1024 light' : 'harness 1600';
+    const base = [P(1, 'meeting_room_1', 0), P(2, 'meeting_room_4', 0), P(3, 'meeting_room_3', 0), P(6, 'meeting_room_5', 0), P(7, 'office_3', 0)];
+    const pz = (id) => ({ id, zone: 'corridor', slot: -1, to: null, to_slot: -1, eta: 0 });
+    await render(page, [...base, pz(4), pz(5)], 1); await settle(page, 20000);
+    // early walkers (short routes, long eta: they wait outside the door) and walkers crossing the hallway
+    const walk = [W(1, 'meeting_room_2', 1, 3), W(2, 'meeting_room_6', 1, 1), W(3, 'meeting_room_4', 1, 2), W(6, 'meeting_room_4', 2, 3), W(7, 'meeting_room_6', 2, 2), pz(4), pz(5), W(8, 'meeting_room_5', 1, 3)];
+    await page.evaluate((src) => { window.__SCAN = new Function('return (' + src + ')')(); }, SCAN.toString());
+    await render(page, walk, 2);
+    const res = await page.evaluate(() => new Promise(res => {
+      const t0 = performance.now(); const over = {}; const runs = []; let idleHits = [], waited = 0, frames = 0;
+      const X = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.25 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.25;
+      const loop = () => {
+        frames++;
+        const r = window.__SCAN(); idleHits = idleHits.concat(r.textHits, r.hallHits, r.figHits);
+        const d = __acePeople.debug(); waited += d.figs.filter(f => f.wait).length;
+        const lab = []; const h = document.querySelector('.ace-hall'); const tw = document.createTreeWalker(h, NodeFilter.SHOW_TEXT); let n; while ((n = tw.nextNode())) { if (!n.nodeValue.trim()) continue; const rg = document.createRange(); rg.selectNodeContents(n); lab.push(...rg.getClientRects()); }
+        const now = performance.now();
+        document.querySelectorAll('.ace-ppl-fig[data-st="walk"]').forEach(f => { const b = f.querySelector('svg').getBoundingClientRect(); const id = f.getAttribute('data-id'); const on = lab.some(l => l.width > 0.5 && X(b, l)); if (on && !over[id]) over[id] = now; if (!on && over[id]) { runs.push(now - over[id]); over[id] = 0; } });
+        if (now - t0 < 6600) requestAnimationFrame(loop); else { const L0 = lab.filter(l => l.width > 0.5); res({ idleHits: idleHits.slice(0, 8), nIdleHits: idleHits.length, runs, waited, frames, fh: d.fh, labW: L0.length ? Math.max(...L0.map(l => l.right)) - Math.min(...L0.map(l => l.left)) : 0 }); }
+      };
+      requestAnimationFrame(loop);
+    }));
+    const maxRun = res.runs.length ? Math.max(...res.runs) : 0;
+    const vmax = Math.max(11 * res.fh, 190), bound = (res.labW + res.fh * 0.65) / vmax * 1000 * 1.1 + 200;
+    info(tag + ': ' + res.frames + ' frames sampled; frames with a walker waiting outside a door: ' + res.waited + '; walker passes over the hallway label (' + Math.round(res.labW) + ' px wide): ' + res.runs.length + ', longest ' + Math.round(maxRun) + ' ms (bound ' + Math.round(bound) + ' ms at the top pace)');
+    ok(res.nIdleHits === 0, tag + ': no standing figure (pausers, waiting walkers, seated) covers text or another figure in any frame', res.idleHits);
+    ok(res.waited > 0, tag + ': early walkers do wait outside the door (the case is exercised)');
+    ok(maxRun <= bound, tag + ': a walker crosses the label at the top pace, never stopping on it', res.runs.map(Math.round));
+    ok(errors.length === 0, tag + ': no console errors', errors);
+    await ctx.close();
+  }
+}
+
 async function tStacking(browser) {
   cur = 'stacking with hover and tooltips';
   const { ctx, page, errors } = await open({ browser });
@@ -508,7 +662,12 @@ async function tReduced(browser) {
   ok(an === 0, 'no idle sway or blink animations', an);
   await sampler(page);
   await render(page, [W(1, 'office_6', 0, 3), P(2, 'meeting_room_1', 0), W(3, 'loft', 0, 2)], 2);
-  await sleep(page, 900);
+  // On the way (in the corridor, counted in no room) the person is not drawn; they fade in at the
+  // destination when the engine counts them there: eta x step_ms after the departure.
+  await sleep(page, 1500);
+  const mid = await dbg(page);
+  ok(mid.figs.find(f => f.id === 1).out && mid.figs.find(f => f.id === 3).out, 'not drawn while on the way (eta not yet elapsed)');
+  await sleep(page, 4800);
   const rows = await stopSampler(page); const d = await dbg(page);
   const s1 = rows.map(r => r.f.find(f => f.id === 1)).filter(Boolean);
   const distinct = [...new Set(s1.map(s => Math.round(s.x) + ',' + Math.round(s.y)))];
@@ -582,7 +741,7 @@ async function tPerf(browser) {
 (async () => {
   const browser = await chromium.launch({ headless: true });
   const only = process.argv[2];
-  const all = { tFidelity, tReconcile, tRepeat, tWalks, tTiming, tAddRemove, tDrag, tMidDrag, tResize, tOverlap, tStacking, tRemount, tReduced, tTouch, tPerf };
+  const all = { tFidelity, tReconcile, tRepeat, tWalks, tTiming, tAddRemove, tDrag, tMidDrag, tResize, tOverlap, tSweep, tHallLabel, tStacking, tRemount, tReduced, tTouch, tPerf };
   for (const [name, fn] of Object.entries(all)) {
     if (only && !name.toLowerCase().includes(only.toLowerCase())) continue;
     const t0 = Date.now(); console.log('> ' + name);

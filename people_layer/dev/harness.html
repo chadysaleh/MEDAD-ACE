@@ -17,7 +17,7 @@ body { margin: 0; font-family: 'Inter', sans-serif; background: var(--ace-bg); c
 #side { flex: 0 0 292px; border-right: 1px solid var(--ace-border); padding: 10px; font: 11px/1.5 'JetBrains Mono', monospace; color: var(--ace-text-dim); }
 #side button, #side select { font: inherit; margin: 2px 2px 2px 0; padding: 2px 6px; background: var(--ace-surface); color: var(--ace-text); border: 1px solid var(--ace-border); border-radius: 2px; cursor: pointer; }
 #main { flex: 1; min-width: 0; padding: 24px 32px 40px; }
-body.phone #side { display: none; }
+body.phone #side, body.noside #side { display: none; }
 body.phone #main { padding: 16px 13px 40px; }
 [data-testid="stLayoutWrapper"] { display: flex; width: 100%; min-width: 0; }
 [data-testid="stVerticalBlock"] { display: flex; flex-direction: column; gap: 1rem; width: 100%; flex: 1 1 0%; min-width: 0; }
@@ -55,12 +55,15 @@ const q = new URLSearchParams(location.search);
 const rootEl = document.documentElement;
 if (q.get('theme')) rootEl.dataset.theme = q.get('theme');
 if (q.get('phone')) document.body.classList.add('phone');
+if (q.get('noside')) document.body.classList.add('noside');
 try { localStorage.removeItem('ace.bp.v1'); } catch (e) {}
 
 let gen = 0;
 function roomHTML(z, occ, sel) {
   gen++;
-  const co2 = 600 + ((z.id.length * 37 + gen * 13) % 500), band = co2 > 1000 ? 'MODERATE' : 'LOW';
+  // H.wide: the widest readings the app can show (4-digit CO2, 2-digit headcount, the longest band name)
+  const co2 = H.wide ? 1888 : 600 + ((z.id.length * 37 + gen * 13) % 500), band = H.wide || co2 > 1000 ? 'MODERATE' : 'LOW';
+  if (H.wide) occ = 10 + occ;
   const c = band === 'LOW' ? 'var(--ace-emerald)' : 'var(--ace-yellow)';
   const tip = `<div class="ace-tip"><div class="ace-tip-head"><span class="ace-tip-name">${z.name}</span><span class="ace-tip-band">${band} · 13</span></div>` +
     `<div class="ace-tip-row"><span>CO₂</span><b>${co2} ppm</b></div><div class="ace-tip-row"><span>TVOC</span><b>134 µg/m³</b></div>` +

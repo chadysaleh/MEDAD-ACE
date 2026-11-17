@@ -54,6 +54,7 @@
   --ace-room-a: rgba(17,21,31,0.96);
   --ace-room-b: rgba(12,15,23,0.96);
   --ace-room-tint: 15%;
+  --ace-air-max: 38%;
   --ace-room-edge: rgba(0,0,0,0.35);
   --ace-room-lift: rgba(0,0,0,0.85);
   --ace-tip-bg: #080A0E;
@@ -151,6 +152,7 @@
   --ace-room-a: #FFFFFF;
   --ace-room-b: #FAFCFF;
   --ace-room-tint: 9%;
+  --ace-air-max: 28%;
   --ace-room-edge: rgba(15,23,42,0.03);
   --ace-room-lift: rgba(15,23,42,0.22);
   --ace-tip-bg: #FFFFFF;
@@ -976,6 +978,83 @@ section[data-testid="stSidebar"] > div { background: transparent !important; }
 .ace-sb-links .row { display: flex; justify-content: space-between; align-items: center; color: var(--ace-text-dim); line-height: 1.95; }
 .ace-sb-links .ok { color: var(--ace-emerald); display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .ace-sb-links .ok i { width: 6px; height: 6px; background: var(--ace-emerald); box-shadow: 0 0 6px var(--ace-emerald); }
+
+/* ---------- Live simulation (every rule below matches nothing while the simulation is off,
+   except the sidebar switch panel) ---------- */
+.st-key-sb_sim {
+  gap: 6px !important; padding: 10px 12px 8px; margin-top: 2px; border-radius: var(--ace-r);
+  border: 1px solid var(--ace-border); box-shadow: var(--ace-shadow);
+  background: linear-gradient(180deg, var(--ace-exp-a), var(--ace-exp-b));
+  transition: border-color 0.2s;
+}
+.st-key-sb_sim:has(.st-key-sim_on input:checked) { border-color: color-mix(in srgb, var(--ace-cyan) 50%, var(--ace-border)); }
+.st-key-sim_on label > div:first-child { background-color: var(--ace-border-hi) !important; }
+.st-key-sim_on label:has(input:checked) > div:first-child { background-color: var(--ace-cyan) !important; }
+.st-key-sim_on label > div:first-child > div { background-color: #FFFFFF !important; box-shadow: 0 1px 3px rgba(0,0,0,0.3); }
+.st-key-sim_on [data-testid="stWidgetLabel"] p { font-weight: 600; color: var(--ace-text) !important; }
+.ace-sim-st {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  font-family: var(--ace-mono); font-size: 0.58rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ace-text-faint);
+  --c: var(--ace-led-off);
+}
+.ace-sim-st.on { --c: var(--ace-cyan); }
+.ace-sim-st .st { display: flex; align-items: center; gap: 6px; color: var(--c); font-weight: 700; white-space: nowrap; }
+.ace-sim-st .st i { width: 6px; height: 6px; background: var(--c); flex-shrink: 0; }
+.ace-sim-st.on .st i { box-shadow: 0 0 6px var(--c); }
+.ace-sim-st > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ace-sim-st b { color: var(--ace-text); font-weight: 600; }
+.ace-sim-err { margin-top: 6px; font-family: var(--ace-mono); font-size: 0.6rem; color: var(--ace-rose); letter-spacing: 0.06em; overflow-wrap: anywhere; }
+
+/* Read-only Layer 1 readout shown in place of the four sliders while the simulation drives them. */
+.ace-mr { padding: 4px 0 2px; }
+.ace-mirror-note {
+  display: flex; align-items: center; gap: 6px; margin-bottom: 12px; font-family: var(--ace-mono); font-size: 0.58rem; font-weight: 700;
+  letter-spacing: 0.14em; text-transform: uppercase; color: var(--ace-cyan);
+}
+.ace-mirror-note i { width: 6px; height: 6px; background: var(--ace-cyan); box-shadow: 0 0 6px var(--ace-cyan); flex-shrink: 0; }
+.ace-mr-h { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.ace-mr-h span { font-size: 0.78rem; font-weight: 500; color: var(--ace-label); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ace-mr-h .ms { font-size: 17px; color: var(--ace-cyan); margin-right: 6px; vertical-align: -4px; }
+.ace-mr-h b { font-family: var(--ace-mono); font-size: 0.84rem; font-weight: 600; color: var(--ace-cyan-hi); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ace-mr-h b i { font-style: normal; font-size: 0.66rem; font-weight: 500; color: var(--ace-text-faint); margin-left: 4px; }
+.ace-mr-bar { height: 4px; margin-top: 8px; background: var(--ace-bg-inset); border: 1px solid var(--ace-border); border-radius: var(--ace-r); overflow: hidden; }
+.ace-mr-bar i { display: block; height: 100%; background: var(--ace-cyan); opacity: 0.85; transition: width 0.6s ease; }
+.ace-mr-ends { display: flex; justify-content: space-between; margin-top: 3px; font-family: var(--ace-mono); font-size: 0.58rem; color: var(--ace-text-faint); }
+
+/* Population control (zone-control card). Inherits the control-module look from st-key-ctl_*. */
+.st-key-ctl_people { --accent: var(--ace-cyan); padding: 12px; gap: 10px; background: var(--ace-well); box-shadow: none; margin-top: 4px; }
+.st-key-ctl_people .ace-ctl-gauge { margin-top: 10px; }
+.st-key-sim_pop_row { gap: 8px !important; align-items: center; flex-wrap: nowrap !important; }
+.st-key-sim_pop_row > * { min-width: 0; }
+.st-key-sim_pop_minus, .st-key-sim_pop_plus { flex: 0 0 auto; width: auto !important; }
+.st-key-ctl_people .st-key-sim_pop_minus button, .st-key-ctl_people .st-key-sim_pop_plus button {
+  min-height: 38px !important; width: 44px; padding: 0 !important; justify-content: center;
+}
+.st-key-ctl_people .st-key-sim_pop_minus button [data-testid="stIconMaterial"],
+.st-key-ctl_people .st-key-sim_pop_plus button [data-testid="stIconMaterial"] { font-size: 20px; margin: 0; }
+/* The text label stays for screen readers only. */
+.st-key-sim_pop_minus button [data-testid="stMarkdownContainer"], .st-key-sim_pop_plus button [data-testid="stMarkdownContainer"] {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+.st-key-sim_pop_row [data-testid="stElementContainer"]:has(.ace-pop) { flex: 1 1 auto; }
+.ace-pop {
+  height: 38px; display: flex; align-items: center; justify-content: center; gap: 6px; box-sizing: border-box;
+  border: 1px solid var(--ace-border); background: var(--ace-bg-inset); border-radius: var(--ace-r);
+  font-family: var(--ace-mono); white-space: nowrap;
+}
+.ace-pop b { font-size: 1.15rem; font-weight: 600; color: var(--ace-text); font-variant-numeric: tabular-nums; }
+.ace-pop span { font-size: 0.7rem; color: var(--ace-text-faint); letter-spacing: 0.04em; }
+
+/* Air cue: a faint haze whose strength (--air, 0..1) follows the room's CO2. Drawn as a background
+   layer, so it always sits under the room's text. */
+.ace-room.air {
+  background:
+    radial-gradient(140% 100% at 50% 100%, color-mix(in srgb, var(--ace-amber) calc(var(--air, 0) * var(--ace-air-max)), transparent), transparent 78%),
+    linear-gradient(180deg, var(--ace-room-a), var(--ace-room-b));
+}
+
+/* The people layer's own element is empty (its script draws inside the plan): take it out of the flow. */
+.st-key-people_layer { display: none !important; }
 
 /* ---------- Footer ---------- */
 .ace-footer {
