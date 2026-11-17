@@ -1,0 +1,2737 @@
+"""
+ACE Analytics Control Center — Proof of Concept
+
+Simulates the 4-layer ACE Analytics intelligence stack (Sensing -> Network/Model ->
+Integration/Middleware -> Intelligence) as an interactive Streamlit dashboard.
+Move the sidebar sliders to mimic live sensor readings and external risk signals;
+the app computes the Brain Power Index (BPI) and a composite Building Health
+Rating, then simulates the BACnet/IP commands and service tickets a real
+Niagara 4 / ThingsBoard deployment would fire in response.
+
+File layout:
+    1. Page config + theme palettes (dark / light)
+    2. Analytics engine (pure functions — the business logic, untouched by the UI)
+    3. UI layer: global CSS, HTML component builders, Plotly figure builders,
+       and render_* functions that place them on the page
+    4. Script flow: state bootstrap -> sidebar inputs -> compute -> render
+
+URL parameter (kept in sync by the theme control itself):
+    ?theme=light   start in light mode (dark is the default)
+"""
+
+import base64
+import html
+import importlib
+import io
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+from PIL import Image
+
+# Sibling modules resolve no matter how the script is launched.
+if str(Path(__file__).parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).parent))
+import live_feed  # noqa: E402
+
+# A long-running server keeps imported modules in memory; reload the connector whenever
+# its file changes so an edit never leaves the app on a stale copy.
+_LF_MTIME = Path(live_feed.__file__).stat().st_mtime
+if getattr(live_feed, "_loaded_mtime", None) != _LF_MTIME:
+    live_feed = importlib.reload(live_feed)
+    live_feed._loaded_mtime = _LF_MTIME
+
+LOGO_PATH = Path(__file__).parent / "medad-tech-logo.png"
+
+# --------------------------------------------------------------------------
+# Page config & theme palettes
+# --------------------------------------------------------------------------
+
+st.set_page_config(
+    page_title="ACE Analytics Control Center",
+    page_icon=":material/sensors:",
+    layout="wide",
+    # "auto": expanded on desktop, collapsed on phones so the dashboard isn't
+    # hidden behind the slider panel on first load.
+    initial_sidebar_state="auto",
+)
+
+# Every color used by custom HTML and Plotly comes from the active palette.
+# Each key is also exported as a CSS custom property (--ace-<key>), so the
+# stylesheet itself contains no hard-coded theme colors.
+_STATUS_DARK = {
+    "cyan": "#06B6D4", "cyan_hi": "#22D3EE", "blue": "#3B82F6", "violet": "#A78BFA",
+    "emerald": "#10B981", "yellow": "#EAB308", "amber": "#F59E0B", "orange": "#F97316", "rose": "#F43F5E",
+}
+# Deeper status hues keep text/lines legible (WCAG-friendly) on white surfaces.
+_STATUS_LIGHT = {
+    "cyan": "#0891B2", "cyan_hi": "#0E7490", "blue": "#2563EB", "violet": "#7C3AED",
+    "emerald": "#059669", "yellow": "#CA8A04", "amber": "#D97706", "orange": "#EA580C", "rose": "#E11D48",
+}
+
+THEME_PALETTES = {
+    "dark": {
+        **_STATUS_DARK,
+        "scheme": "dark",
+        "bg": "#0F111A", "bg_inset": "#0A0C10", "surface": "#1A1E29", "surface_lo": "#151924",
+        "tile_a": "#1C2130", "tile_b": "#161A25", "card_a": "#1A1E29", "card_b": "#161A24",
+        "well": "rgba(10,12,16,0.55)", "header_bg": "rgba(13,15,23,0.86)", "banner_bg": "#141823",
+        "border": "#2A2F3D", "border_hi": "#3A4152", "off": "#3A4152", "led_off": "#4B5263",
+        "text": "#E6E9F0", "text_dim": "#9AA3B2", "text_faint": "#5F6779", "label": "#C3C9D5",
+        "glow_a": "rgba(6,182,212,0.08)", "glow_b": "rgba(59,130,246,0.06)", "glow_pct": "45%", "tint": "14%",
+        "shadow": "0 4px 6px -1px rgba(0,0,0,0.5)", "shadow_lg": "0 12px 30px -14px rgba(0,0,0,0.7)",
+        "sidebar_a": "#0D1018", "sidebar_b": "#0A0C12", "exp_a": "rgba(26,30,41,0.9)", "exp_b": "rgba(19,23,33,0.9)",
+        "input_bg": "#0A0C10", "hover_bg": "rgba(255,255,255,0.035)",
+        "bp_bg": "#0B1018", "bp_bar_a": "#121722", "bp_bar_b": "#0E121B", "bp_canvas": "#0B1220",
+        "bp_grid_major": "rgba(59,130,246,0.11)", "bp_grid_minor": "rgba(59,130,246,0.045)",
+        "bp_ink": "rgba(148,163,184,0.42)", "bp_ink_faint": "rgba(148,163,184,0.14)",
+        "bp_label": "rgba(148,163,184,0.6)", "bp_plan_bg": "rgba(11,18,32,0.55)",
+        "room_a": "rgba(17,21,31,0.96)", "room_b": "rgba(12,15,23,0.96)", "room_tint": "15%",
+        "room_edge": "rgba(0,0,0,0.35)", "room_lift": "rgba(0,0,0,0.85)",
+        "tip_bg": "#080A0E", "tip_shadow": "rgba(0,0,0,0.9)",
+        "btn_a": "#2B3142", "btn_b": "#1E2333", "btn_c": "#171B27", "btn_d": "#121620",
+        "btn_border": "#3A4152", "btn_border_top": "#4B5468", "btn_border_bottom": "#07080C",
+        "btn_text": "#E6E9F0", "btn_hover_text": "#FFFFFF", "btn_hi": "rgba(255,255,255,0.07)",
+        "btn_press_a": "#11141D", "btn_press_b": "#1A1F2D", "btn_press_shadow": "rgba(0,0,0,0.65)",
+        "btn_dis_a": "#141822", "btn_dis_b": "#10131B", "btn_dis_text": "#6B7385", "btn_dis_border": "#222736",
+        "plot_grid": "rgba(42,47,61,0.6)", "proto_bacnet": "#4ADE80", "proto_facilio": "#FACC15",
+    },
+    "light": {
+        **_STATUS_LIGHT,
+        "scheme": "light",
+        "bg": "#F3F5F9", "bg_inset": "#EEF1F6", "surface": "#FFFFFF", "surface_lo": "#F8FAFC",
+        "tile_a": "#FFFFFF", "tile_b": "#F7F9FC", "card_a": "#FFFFFF", "card_b": "#F9FAFC",
+        "well": "rgba(241,244,249,0.95)", "header_bg": "rgba(255,255,255,0.86)", "banner_bg": "#FFFFFF",
+        "border": "#DCE1E9", "border_hi": "#C5CDD8", "off": "#C5CDD8", "led_off": "#A3ACBA",
+        "text": "#0F172A", "text_dim": "#475569", "text_faint": "#7B879A", "label": "#334155",
+        "glow_a": "rgba(6,182,212,0.07)", "glow_b": "rgba(59,130,246,0.05)", "glow_pct": "16%", "tint": "9%",
+        "shadow": "0 1px 2px rgba(15,23,42,0.06), 0 4px 10px -2px rgba(15,23,42,0.08)",
+        "shadow_lg": "0 10px 24px -14px rgba(15,23,42,0.28)",
+        "sidebar_a": "#FFFFFF", "sidebar_b": "#F7F9FC", "exp_a": "#FFFFFF", "exp_b": "#FAFBFD",
+        "input_bg": "#FFFFFF", "hover_bg": "rgba(15,23,42,0.045)",
+        "bp_bg": "#FFFFFF", "bp_bar_a": "#FFFFFF", "bp_bar_b": "#F6F8FB", "bp_canvas": "#F5F9FF",
+        "bp_grid_major": "rgba(37,99,235,0.13)", "bp_grid_minor": "rgba(37,99,235,0.05)",
+        "bp_ink": "rgba(30,58,138,0.45)", "bp_ink_faint": "rgba(30,58,138,0.15)",
+        "bp_label": "rgba(30,58,138,0.6)", "bp_plan_bg": "rgba(255,255,255,0.65)",
+        "room_a": "#FFFFFF", "room_b": "#FAFCFF", "room_tint": "9%",
+        "room_edge": "rgba(15,23,42,0.03)", "room_lift": "rgba(15,23,42,0.22)",
+        "tip_bg": "#FFFFFF", "tip_shadow": "rgba(15,23,42,0.25)",
+        "btn_a": "#FFFFFF", "btn_b": "#F5F7FA", "btn_c": "#ECEFF4", "btn_d": "#E4E8EE",
+        "btn_border": "#C9D1DC", "btn_border_top": "#DCE2EA", "btn_border_bottom": "#A9B3C1",
+        "btn_text": "#1E293B", "btn_hover_text": "#0F172A", "btn_hi": "rgba(255,255,255,0.95)",
+        "btn_press_a": "#E4E8EE", "btn_press_b": "#EEF1F5", "btn_press_shadow": "rgba(15,23,42,0.18)",
+        "btn_dis_a": "#F1F3F7", "btn_dis_b": "#E9ECF1", "btn_dis_text": "#7B8596", "btn_dis_border": "#DCE1E9",
+        "plot_grid": "rgba(15,23,42,0.08)", "proto_bacnet": "#16A34A", "proto_facilio": "#CA8A04",
+    },
+}
+
+# The terminal log is intentionally dark in both themes (an inset console),
+# so its colors are fixed rather than theme-driven.
+TERM = {
+    "bg": "#0A0C10", "border": "#1E2330", "bar_a": "#151923", "bar_b": "#10131B",
+    "faint": "#5F6779", "dim": "#9AA3B2", "tree": "#3A4152", "label": "#22D3EE", "cyan": "#06B6D4",
+    "green": "#4ADE80", "yellow": "#FACC15", "rose": "#F43F5E", "amber": "#F59E0B", "emerald": "#10B981",
+}
+
+
+def _resolve_theme_mode() -> str:
+    """Theme for this run, decided *before* anything renders.
+
+    The theme control's value is already in session_state when a rerun starts;
+    on a fresh session it falls back to the ?theme= URL parameter the control
+    is bound to. Anything unrecognised resolves to dark.
+    """
+    mode = st.session_state.get("theme")
+    if mode not in THEME_PALETTES:
+        mode = st.query_params.get("theme")
+    return mode if mode in THEME_PALETTES else "dark"
+
+
+THEME_MODE = _resolve_theme_mode()
+T = THEME_PALETTES[THEME_MODE]
+
+RISK_STATUS_COLOR = {"Normal": T["emerald"], "Elevated": T["amber"], "Critical": T["rose"]}
+SEVERITY_COLOR = {"info": T["cyan"], "elevated": T["amber"], "critical": T["rose"]}
+SEVERITY_TAG = {"info": "INFO", "elevated": "WARN", "critical": "CRIT"}
+
+NAV_OVERVIEW = "overview"
+NAV_ZONES = "zones"
+NAV_LABELS = {
+    NAV_OVERVIEW: ":material/space_dashboard: Building Overview",
+    NAV_ZONES: ":material/apartment: Floor Plan & Zones",
+}
+
+# --------------------------------------------------------------------------
+# Analytics engine (pure functions)
+# --------------------------------------------------------------------------
+
+
+def calc_bpi(co2: float) -> float:
+    """Brain Power Index from the ACE Analytics deck's cognitive-decay formula."""
+    bpi = 100 - ((co2 - 600) / 400 * 21)
+    return float(np.clip(bpi, 0, 100))
+
+
+def calc_bio_hazard_score(tvoc: float, pm25: float, flu_intensity: float, sickness_index: float) -> float:
+    """Composite 0-100 Building Health Rating (100 = healthiest).
+
+    Each input is normalized to a 0-100 risk contribution, then combined with
+    fixed weights (TVOC 30%, PM2.5 30%, flu season 20%, sickness index 20%)
+    reflecting that air quality is the more directly controllable lever versus
+    the two external epidemiological signals.
+    """
+    risk_tvoc = min(tvoc / 1000, 1.0) * 100
+    risk_pm25 = min(pm25 / 150, 1.0) * 100
+    risk_flu = (flu_intensity / 10) * 100
+    risk_sick = (sickness_index / 10) * 100
+
+    composite_risk = 0.30 * risk_tvoc + 0.30 * risk_pm25 + 0.20 * risk_flu + 0.20 * risk_sick
+    return float(np.clip(100 - composite_risk, 0, 100))
+
+
+# Sick Building Syndrome (SBS) risk weights. CO2 and TVOC lead because they are
+# the direct, well-documented drivers of classic SBS symptoms (headaches, brain
+# fog, mucous membrane irritation); PM2.5 and occupancy follow as respiratory
+# and ventilation-load contributors; dust storms and community illness signals
+# are weighted lightest since they compound indoor conditions rather than
+# causing them directly.
+SBS_WEIGHTS = {
+    "co2": 0.25,
+    "tvoc": 0.20,
+    "pm25": 0.15,
+    "occupancy": 0.15,
+    "dust_risk": 0.10,
+    "flu_intensity": 0.075,
+    "sickness_index": 0.075,
+}
+
+_DUST_RISK_SCORE = {"Low": 0, "Medium": 50, "Severe": 100}
+
+
+def _sbs_factor_contributions(co2: float, tvoc: float, pm25: float, occupancy: float, dust_risk: str, flu_intensity: float, sickness_index: float) -> dict:
+    """Each factor normalized to 0-100 risk, then multiplied by its SBS weight."""
+    normalized = {
+        "co2": np.clip((co2 - 400) / (2000 - 400), 0, 1) * 100,
+        "tvoc": min(tvoc / 1000, 1.0) * 100,
+        "pm25": min(pm25 / 150, 1.0) * 100,
+        "occupancy": min(occupancy / 150, 1.0) * 100,
+        "dust_risk": _DUST_RISK_SCORE.get(dust_risk, 0),
+        "flu_intensity": (flu_intensity / 10) * 100,
+        "sickness_index": (sickness_index / 10) * 100,
+    }
+    return {factor: normalized[factor] * SBS_WEIGHTS[factor] for factor in SBS_WEIGHTS}
+
+
+def calc_sbs_risk_score(co2: float, tvoc: float, pm25: float, occupancy: float, dust_risk: str, flu_intensity: float, sickness_index: float) -> float:
+    """Composite 0-100 Sick Building Syndrome risk score (100 = highest risk)."""
+    contributions = _sbs_factor_contributions(co2, tvoc, pm25, occupancy, dust_risk, flu_intensity, sickness_index)
+    return float(np.clip(sum(contributions.values()), 0, 100))
+
+
+SBS_FACTOR_LABELS = {
+    "co2": "CO2",
+    "tvoc": "TVOC",
+    "pm25": "PM2.5",
+    "occupancy": "Occupancy",
+    "dust_risk": "Dust Storm Risk",
+    "flu_intensity": "Flu Season Intensity",
+    "sickness_index": "Sickness Index",
+}
+
+
+def sbs_top_contributors(co2: float, tvoc: float, pm25: float, occupancy: float, dust_risk: str, flu_intensity: float, sickness_index: float, top_n: int = 2) -> list:
+    """Human-readable names of the factors driving the current SBS score, largest first."""
+    contributions = _sbs_factor_contributions(co2, tvoc, pm25, occupancy, dust_risk, flu_intensity, sickness_index)
+    ranked = sorted(contributions.items(), key=lambda item: item[1], reverse=True)
+    return [SBS_FACTOR_LABELS[factor] for factor, _ in ranked[:top_n]]
+
+
+def sbs_risk_band(score: float) -> str:
+    if score >= 85:
+        return "Severe"
+    if score >= 65:
+        return "High"
+    if score >= 40:
+        return "Moderate"
+    return "Low"
+
+
+ZONE_STATUS_COLOR = {
+    "Low": T["emerald"],
+    "Moderate": T["yellow"],
+    "High": T["orange"],
+    "Severe": T["rose"],
+}
+
+# 13 independently-sensed zones: 6 perimeter offices, 1 central loft (8 tables),
+# 6 meeting rooms flanking a hallway (3 each side). Each future add-on (filter
+# maintenance, cleaning dispatch, etc.) hooks off this same zone list so new
+# per-zone features don't need their own separate data model.
+ZONES = (
+    [{"id": f"office_{i}", "name": f"Office {i}", "type": "office"} for i in range(1, 7)]
+    + [{"id": "loft", "name": "The Loft", "type": "loft"}]
+    + [{"id": f"meeting_room_{i}", "name": f"Meeting Room {i}", "type": "meeting_room"} for i in range(1, 7)]
+)
+
+# Plausible (min, max) per reading for each zone type, used to clip the
+# per-rerun random-walk simulation and to seed initial values.
+ZONE_TYPE_BOUNDS = {
+    "office": {"co2": (450, 1200), "tvoc": (50, 400), "pm25": (5, 40), "occupancy": (0, 8)},
+    "loft": {"co2": (500, 1400), "tvoc": (80, 500), "pm25": (10, 60), "occupancy": (0, 45)},
+    "meeting_room": {"co2": (500, 1500), "tvoc": (80, 450), "pm25": (10, 50), "occupancy": (0, 12)},
+}
+
+ZONE_TYPE_BASELINE = {
+    "office": {"co2": 600.0, "tvoc": 120.0, "pm25": 15.0, "occupancy": 3.0},
+    "loft": {"co2": 700.0, "tvoc": 180.0, "pm25": 22.0, "occupancy": 18.0},
+    "meeting_room": {"co2": 650.0, "tvoc": 150.0, "pm25": 18.0, "occupancy": 4.0},
+}
+
+# Occupancy at/above which a "Dispatch Cleaners" action becomes available for
+# that zone type. Offices are small (≈6 desks), the loft is a large open area
+# (8 tables), meeting rooms sit in between — tunable defaults for now.
+ZONE_CLEANING_THRESHOLD = {"office": 6, "loft": 30, "meeting_room": 8}
+
+_ZONE_STEP_SIGMA = {"co2": 15.0, "tvoc": 10.0, "pm25": 2.0, "occupancy": 1.5}
+
+
+def simulate_zone_step(zone_type: str, prev: dict, rng: np.random.Generator) -> dict:
+    """Small random-walk drift on a zone's 4 readings, clipped to that type's plausible bounds."""
+    bounds = ZONE_TYPE_BOUNDS[zone_type]
+    new_reading = {}
+    for field in ("co2", "tvoc", "pm25", "occupancy"):
+        lo, hi = bounds[field]
+        drifted = prev[field] + rng.normal(0, _ZONE_STEP_SIGMA[field])
+        new_reading[field] = float(np.clip(drifted, lo, hi))
+    return new_reading
+
+
+def evaluate_alerts(readings: dict, prev_pm25: float) -> dict:
+    """Return {alert_key: bool} for whether each alert condition is currently true."""
+    co2, tvoc, pm25, occupancy = readings["co2"], readings["tvoc"], readings["pm25"], readings["occupancy"]
+    bpi = readings["bpi"]
+    dust_risk = readings["dust_risk"]
+    flu_intensity, sickness_index = readings["flu_intensity"], readings["sickness_index"]
+
+    pm25_rising = pm25 > prev_pm25
+    pm25_sustained_high = pm25 > 35
+
+    return {
+        "hvac_flush": co2 > 900 or bpi < 85,
+        "cleaning_ticket": occupancy > 50 or tvoc > 300,
+        "hepa_filter": (dust_risk == "Severe" and pm25_rising) or pm25_sustained_high,
+        "pandemic_protocol": flu_intensity > 7 or sickness_index > 7,
+        "sbs_risk": readings["sbs_risk_score"] >= 65,
+    }
+
+
+ALERT_META = {
+    "hvac_flush": {
+        "severity": "elevated",
+        "label": "HVAC Flush / Fresh Air Intake Boost",
+        "command": lambda r: f"BACnet/IP >> AHU-3: SET FreshAirDamper=80% (Trigger: CO2 {r['co2']:.0f}ppm, BPI {r['bpi']:.0f}%)",
+    },
+    "cleaning_ticket": {
+        "severity": "info",
+        "label": "Ad-Hoc Cleaning Ticket Generated",
+        "command": lambda r: f"Facilio >> New Ticket: Zone Cleaning Dispatch (Trigger: Occupancy {r['occupancy']:.0f}, TVOC {r['tvoc']:.0f}µg/m³)",
+    },
+    "hepa_filter": {
+        "severity": "elevated",
+        "label": "Pre-Emptive HEPA Filter Replacement Required",
+        "command": lambda r: f"BACnet/IP >> AHU-3: SET FilterReplacement=REQUESTED (Trigger: PM2.5 {r['pm25']:.0f}µg/m³, Dust Risk {r['dust_risk']})",
+    },
+    "pandemic_protocol": {
+        "severity": "critical",
+        "label": "Pandemic Mitigation Protocol Enabled",
+        "command": lambda r: f"BACnet/IP >> Building-Wide: SET CO2Target=700ppm, ContinuousPurge=ON (Trigger: Flu {r['flu_intensity']:.0f}/10, Sickness {r['sickness_index']:.0f}/10)",
+    },
+    "sbs_risk": {
+        "severity": "critical",
+        "label": "Sick Building Syndrome Risk Elevated",
+        "command": lambda r: (
+            f"Facility Advisory >> SBS Risk Score {r['sbs_risk_score']:.0f}/100 ({sbs_risk_band(r['sbs_risk_score'])}) "
+            f"— Primary drivers: {', '.join(sbs_top_contributors(r['co2'], r['tvoc'], r['pm25'], r['occupancy'], r['dust_risk'], r['flu_intensity'], r['sickness_index']))}"
+        ),
+    },
+}
+
+# Human-readable restatement of evaluate_alerts() for the rules panel (display only).
+ALERT_RULE_TEXT = {
+    "hvac_flush": "CO₂ > 900 ppm  ∨  BPI < 85%",
+    "cleaning_ticket": "Occupancy > 50  ∨  TVOC > 300 µg/m³",
+    "hepa_filter": "(Dust = Severe ∧ PM2.5 rising)  ∨  PM2.5 > 35",
+    "pandemic_protocol": "Flu > 7  ∨  Sickness > 7",
+    "sbs_risk": "SBS Risk Score ≥ 65",
+}
+
+# ==========================================================================
+# UI LAYER
+# ==========================================================================
+
+# --------------------------------------------------------------------------
+# Global stylesheet (theme-agnostic: every color is a --ace-* / --term-* var)
+# --------------------------------------------------------------------------
+
+_GLOBAL_CSS = """
+/* ---------- Canvas & Streamlit chrome ---------- */
+:root { color-scheme: var(--ace-scheme); }
+.stApp {
+  background:
+    radial-gradient(1100px 520px at 88% -8%, var(--ace-glow-a), transparent 60%),
+    radial-gradient(900px 480px at -8% 108%, var(--ace-glow-b), transparent 60%),
+    var(--ace-bg) !important;
+  color: var(--ace-text);
+}
+header[data-testid="stHeader"] { background: transparent !important; pointer-events: none; }
+header[data-testid="stHeader"] button,
+header[data-testid="stHeader"] a,
+header[data-testid="stHeader"] [role="button"] { pointer-events: auto; }
+[data-testid="stAppDeployButton"], [data-testid="stDecoration"] { display: none !important; }
+[data-testid="stMainBlockContainer"] { padding: 0 2rem 2.5rem !important; max-width: 1720px; }
+[data-testid="stHeaderActionElements"] { display: none !important; }
+/* Keep elements fully opaque while a rerun is in flight (no stale-fade flicker). */
+[data-stale="true"] { opacity: 1 !important; transition: none !important; }
+::selection { background: rgba(6,182,212,0.35); }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: var(--ace-border-hi); }
+*::-webkit-scrollbar-track { background: transparent; }
+
+.ms {
+  font-family: 'Material Symbols Rounded'; font-weight: normal; font-style: normal;
+  font-size: 18px; line-height: 1; letter-spacing: normal; text-transform: none;
+  display: inline-block; white-space: nowrap; direction: ltr; vertical-align: middle;
+  -webkit-font-smoothing: antialiased; font-feature-settings: 'liga';
+}
+
+/* ---------- Sticky header ---------- */
+/* Keyed containers are wrapped in a stLayoutWrapper exactly as tall as the
+   container, so the sticky positioning has to live on that wrapper. */
+[data-testid="stLayoutWrapper"]:has(> .st-key-ace_header) { position: sticky; top: 0; z-index: 990; }
+.st-key-ace_header {
+  position: relative;
+  width: calc(100% + 4rem) !important; max-width: none !important;
+  margin: 0 -2rem 0.6rem; padding: 0.85rem 2rem 0; gap: 0.35rem;
+  background: var(--ace-header-bg);
+  backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%);
+  border-bottom: 1px solid var(--ace-border);
+  box-shadow: var(--ace-shadow-lg);
+}
+.st-key-ace_header::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px;
+  background: linear-gradient(90deg, transparent, var(--ace-cyan) 30%, var(--ace-blue) 70%, transparent);
+  opacity: 0.55;
+}
+.stApp:has([data-testid="stExpandSidebarButton"]) .st-key-ace_header { padding-left: 4rem; }
+@media (max-width: 1100px) {
+  .ace-brand .ace-brand-title { white-space: normal; text-overflow: clip; font-size: 1.15rem; }
+}
+/* When the header itself is narrow (sidebar open on a tablet), give the brand
+   its own row and put status + logo on the row below. */
+.st-key-ace_header { container: acehdr / inline-size; }
+@container acehdr (max-width: 640px) {
+  .st-key-ace_header [data-testid="stHorizontalBlock"] { flex-wrap: wrap !important; row-gap: 8px; }
+  .st-key-ace_header [data-testid="stColumn"]:first-child { flex: 1 1 100% !important; width: 100% !important; min-width: 100% !important; }
+  .ace-hstrip { justify-content: flex-start; }
+}
+@media (max-width: 640px) {
+  [data-testid="stMainBlockContainer"] { padding: 0 1rem 2rem !important; }
+  /* Columns stack on phones, so a pinned header would eat a quarter of the
+     screen: let it scroll away, and drop the duplicate logo (sidebar has one). */
+  [data-testid="stLayoutWrapper"]:has(> .st-key-ace_header) { position: static; }
+  .st-key-ace_header { width: calc(100% + 2rem) !important; margin: 0 -1rem 0.6rem; padding: 0.6rem 1rem 0; }
+  .st-key-ace_header [data-testid="stColumn"]:has(.ace-logo) { display: none; }
+  .ace-hstrip { justify-content: flex-start; }
+  .ace-brand-sub { display: none; }
+}
+
+.ace-brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.ace-brand-mark {
+  width: 40px; height: 40px; flex-shrink: 0; display: grid; place-items: center; color: #fff;
+  border-radius: var(--ace-r); background: linear-gradient(135deg, var(--ace-cyan), var(--ace-blue));
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.10), 0 6px 18px -6px rgba(6,182,212,0.7);
+}
+.ace-brand-mark .ms { font-size: 24px; }
+.ace-brand-title {
+  font-family: var(--ace-display); font-size: 1.3rem; font-weight: 700; letter-spacing: -0.01em;
+  color: var(--ace-text); line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ace-brand-title span {
+  background: linear-gradient(90deg, var(--ace-cyan), var(--ace-blue));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.ace-brand-sub {
+  font-family: var(--ace-mono); font-size: 0.64rem; letter-spacing: 0.16em; text-transform: uppercase;
+  color: var(--ace-text-faint); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+.ace-hstrip { display: flex; justify-content: flex-end; align-items: stretch; gap: 0; flex-wrap: nowrap; }
+.ace-status {
+  display: flex; align-items: center; gap: 12px; padding: 6px 14px; margin-right: 6px;
+  border: 1px solid color-mix(in srgb, var(--c) 45%, var(--ace-border));
+  background: color-mix(in srgb, var(--c) 9%, transparent); border-radius: var(--ace-r);
+}
+.ace-status-label, .ace-hstat span {
+  font-family: var(--ace-mono); font-size: 0.58rem; letter-spacing: 0.15em;
+  color: var(--ace-text-faint); text-transform: uppercase; display: block; white-space: nowrap;
+}
+.ace-status-value {
+  font-family: var(--ace-mono); font-weight: 700; font-size: 0.86rem; letter-spacing: 0.12em; color: var(--c);
+  text-shadow: 0 0 12px color-mix(in srgb, var(--c) var(--ace-glow-pct), transparent);
+}
+.ace-dot {
+  width: 9px; height: 9px; border-radius: 50%; background: var(--c); flex-shrink: 0; position: relative;
+  box-shadow: 0 0 10px var(--c);
+}
+.ace-dot::after {
+  content: ""; position: absolute; inset: -1px; border-radius: 50%; border: 2px solid var(--c);
+  animation: acePing 1.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+@keyframes acePing { 0% { transform: scale(1); opacity: 0.9; } 80%, 100% { transform: scale(2.8); opacity: 0; } }
+.ace-hstat { display: flex; flex-direction: column; justify-content: center; padding: 4px 14px; border-left: 1px solid var(--ace-border); }
+.ace-hstat b { font-family: var(--ace-mono); font-size: 0.84rem; color: var(--ace-text); font-weight: 600; white-space: nowrap; }
+@media (max-width: 1500px) { .ace-hstat.opt { display: none; } }
+@media (max-width: 1150px) { .ace-hstat { display: none; } }
+.ace-logo { display: flex; justify-content: flex-end; align-items: center; }
+.ace-logo img { max-height: 34px; max-width: 100%; height: auto; width: auto; display: block; }
+
+/* Nav row: tab bar (st.radio) left, theme switch (st.segmented_control) right */
+.st-key-ace_navrow { gap: 4px 12px; flex-wrap: wrap !important; }
+}
+.st-key-nav [role="radiogroup"] { gap: 0 !important; flex-wrap: nowrap; }
+.st-key-nav label[data-baseweb="radio"] {
+  margin: 0 !important; padding: 9px 18px 10px; cursor: pointer;
+  border-bottom: 2px solid transparent; transition: background 0.15s, border-color 0.15s;
+}
+.st-key-nav label[data-baseweb="radio"] > div:first-child { display: none; }
+.st-key-nav label[data-baseweb="radio"]:hover { background: var(--ace-hover-bg); }
+.st-key-nav label[data-baseweb="radio"]:has(input:checked) {
+  border-bottom-color: var(--ace-cyan);
+  background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--ace-cyan) 12%, transparent));
+}
+.st-key-nav label[data-baseweb="radio"] p {
+  font-family: var(--ace-mono); font-size: 0.74rem; letter-spacing: 0.12em; text-transform: uppercase;
+  color: var(--ace-text-dim) !important; font-weight: 600; white-space: nowrap;
+}
+.st-key-nav label[data-baseweb="radio"]:has(input:checked) p { color: var(--ace-text) !important; }
+.st-key-nav label[data-baseweb="radio"]:has(input:checked) [data-testid="stIconMaterial"] { color: var(--ace-cyan); }
+@media (max-width: 640px) {
+  .st-key-nav label[data-baseweb="radio"] { padding: 9px 10px 10px; }
+  .st-key-nav label[data-baseweb="radio"] p { font-size: 0.66rem; letter-spacing: 0.06em; }
+}
+.st-key-theme { margin-bottom: 6px; }
+.st-key-theme [data-testid="stButtonGroup"] { gap: 0; }
+.st-key-theme button {
+  min-height: 30px !important; padding: 2px 10px !important; border-radius: var(--ace-r) !important;
+  background: var(--ace-well) !important; border: 1px solid var(--ace-border) !important; color: var(--ace-text-faint) !important;
+  box-shadow: none !important;
+}
+/* Icon-only at every width: the label text is hidden, the ::before icon carries the meaning. */
+.st-key-theme button p { font-size: 0 !important; letter-spacing: 0; }
+.st-key-theme button p::before {
+  font-family: 'Material Symbols Rounded'; font-size: 15px; font-weight: normal; letter-spacing: normal; text-transform: none;
+  font-feature-settings: 'liga'; vertical-align: -3px; margin-right: 0; display: inline-block; line-height: 1;
+}
+.st-key-theme button:nth-of-type(1) p::before { content: "dark_mode"; }
+.st-key-theme button:nth-of-type(2) p::before { content: "light_mode"; }
+.st-key-theme button:hover { color: var(--ace-text) !important; border-color: var(--ace-border-hi) !important; }
+.st-key-theme button[data-testid*="Active"] {
+  color: var(--ace-cyan) !important; border-color: color-mix(in srgb, var(--ace-cyan) 55%, var(--ace-border)) !important;
+  background: color-mix(in srgb, var(--ace-cyan) 12%, var(--ace-surface)) !important;
+}
+
+/* ---------- Section headers ---------- */
+.ace-sec {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
+  margin-top: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--ace-border);
+}
+.ace-sec-kicker { font-family: var(--ace-mono); font-size: 0.62rem; letter-spacing: 0.18em; text-transform: uppercase; color: var(--ace-cyan); }
+.ace-sec-title { font-family: var(--ace-display); font-size: 1.12rem; font-weight: 600; color: var(--ace-text); margin-top: 2px; }
+.ace-sec-aside {
+  display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end;
+  font-family: var(--ace-mono); font-size: 0.66rem; color: var(--ace-text-faint); letter-spacing: 0.08em; text-transform: uppercase;
+}
+.ace-chip-sm {
+  font-family: var(--ace-mono); font-size: 0.62rem; letter-spacing: 0.12em; text-transform: uppercase; font-weight: 600;
+  color: var(--c, var(--ace-text-dim)); border: 1px solid color-mix(in srgb, var(--c, var(--ace-text-faint)) 55%, transparent);
+  background: color-mix(in srgb, var(--c, var(--ace-text-faint)) 10%, transparent); padding: 2px 7px; border-radius: var(--ace-r);
+  white-space: nowrap;
+}
+
+/* ---------- KPI tiles (bento) ---------- */
+/* Tiles sit in keyed containers laid out as CSS grids; every tile is also a click target. */
+.st-key-bento_ov { display: grid !important; grid-template-columns: 1.15fr 1fr 1fr; grid-auto-rows: minmax(150px, auto); gap: 12px !important; }
+.st-key-bento_ov > *:has(.ace-hero) { grid-row: span 2; }
+.st-key-bento_zone { display: grid !important; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px !important; }
+[class*="st-key-bento_"] > * { min-width: 0; height: 100%; }
+@media (max-width: 1200px) { .st-key-bento_zone { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 900px) {
+  .st-key-bento_ov { grid-template-columns: 1fr 1fr; }
+  .st-key-bento_ov > *:has(.ace-hero) { grid-column: span 2; grid-row: auto; }
+}
+@media (max-width: 560px) {
+  .st-key-bento_ov { grid-template-columns: 1fr; }
+  .st-key-bento_zone { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .st-key-bento_ov > *:has(.ace-hero) { grid-column: auto; }
+}
+.ace-tile {
+  position: relative; overflow: hidden; display: flex; flex-direction: column; min-height: 150px; min-width: 0;
+  padding: 14px 16px 12px; border-radius: var(--ace-r); border: 1px solid var(--ace-border);
+  background:
+    linear-gradient(155deg, color-mix(in srgb, var(--accent) var(--ace-tint), transparent) 0%, transparent 48%),
+    linear-gradient(180deg, var(--ace-tile-a), var(--ace-tile-b));
+  box-shadow: var(--ace-shadow); transition: border-color 0.2s;
+}
+.ace-tile { height: 100%; }
+.ace-tile:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--ace-border)); }
+/* Chart hint + active state for clickable tiles */
+.ace-tile-value .open { position: absolute; right: 0; top: 50%; transform: translateY(-50%); display: inline-flex; color: var(--ace-text-faint); transition: color 0.2s; }
+.ace-tile-value .open .ms { font-size: 19px; color: inherit; }
+[class*="st-key-clk_"]:hover .ace-tile { border-color: color-mix(in srgb, var(--accent) 55%, var(--ace-border)); }
+[class*="st-key-clk_"]:hover .ace-tile .open, .ace-tile.act .open { color: var(--accent); }
+.ace-tile.act { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 0 22px -6px var(--accent), var(--ace-shadow); }
+[class*="st-key-clk_"]:has(button:focus-visible) :is(.ace-tile, .ace-room) { outline: 2px solid var(--ace-cyan); outline-offset: 2px; }
+.ace-tile::before {
+  content: ""; position: absolute; left: 0; top: 0; right: 0; height: 2px;
+  background: linear-gradient(90deg, var(--accent), transparent 75%);
+}
+.ace-tile-head { display: flex; align-items: center; gap: 8px; color: var(--ace-text-dim); position: relative; z-index: 1; min-width: 0; }
+.ace-tile-head .ms { font-size: 17px; color: var(--accent); }
+.ace-tile-label { font-size: 0.7rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ace-tile-tag {
+  margin-left: auto; font-family: var(--ace-mono); font-size: 0.58rem; letter-spacing: 0.1em; color: var(--ace-text-faint);
+  border: 1px solid var(--ace-border); padding: 1px 6px; border-radius: var(--ace-r); white-space: nowrap; flex-shrink: 0;
+}
+.ace-tile-tag.band { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 12%, transparent); font-weight: 700; }
+.ace-tile-value {
+  font-family: var(--ace-mono); font-size: 2.1rem; font-weight: 600; color: var(--ace-text); white-space: nowrap;
+  letter-spacing: -0.02em; line-height: 1.1; margin-top: 12px; position: relative; z-index: 1;
+}
+.ace-tile-value .u { font-size: 0.9rem; color: var(--ace-text-dim); font-weight: 500; margin-left: 4px; letter-spacing: 0; }
+.st-key-bento_zone .ace-tile { min-height: 132px; padding: 12px 14px 10px; }
+.st-key-bento_zone .ace-tile-value { font-size: 1.65rem; margin-top: 10px; }
+.ace-tile-foot {
+  display: flex; align-items: center; gap: 8px; margin-top: 6px; position: relative; z-index: 1;
+  font-family: var(--ace-mono); font-size: 0.68rem; flex-wrap: wrap;
+}
+.ace-delta { font-weight: 700; padding: 1px 6px; border-radius: var(--ace-r); white-space: nowrap; }
+.ace-delta.good { color: var(--ace-emerald); background: color-mix(in srgb, var(--ace-emerald) 13%, transparent); }
+.ace-delta.bad { color: var(--ace-rose); background: color-mix(in srgb, var(--ace-rose) 13%, transparent); }
+.ace-delta.neutral { color: var(--ace-cyan); background: color-mix(in srgb, var(--ace-cyan) 13%, transparent); }
+.ace-delta.flat { color: var(--ace-text-faint); background: var(--ace-hover-bg); }
+.ace-delta-note { color: var(--ace-text-faint); white-space: nowrap; }
+.ace-spark { position: absolute; left: 0; right: 0; bottom: 0; height: 46px; pointer-events: none; }
+.ace-spark img { display: block; width: 100%; height: 100%; }
+
+.ace-hero { min-height: 312px; }
+.ace-hero-status { display: flex; align-items: center; gap: 18px; margin-top: 20px; position: relative; z-index: 1; }
+.ace-hero-ring {
+  width: 66px; height: 66px; border-radius: 50%; flex-shrink: 0; display: grid; place-items: center; position: relative;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 28%, transparent), transparent 70%);
+}
+.ace-hero-ring::before, .ace-hero-ring::after {
+  content: ""; position: absolute; inset: -1px; border-radius: 50%; border: 1px solid var(--accent);
+  animation: aceRing 2.4s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+.ace-hero-ring::after { animation-delay: 1.2s; }
+@keyframes aceRing { 0% { transform: scale(1); opacity: 0.7; } 100% { transform: scale(1.7); opacity: 0; } }
+.ace-hero-core { width: 18px; height: 18px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 20px var(--accent); }
+.ace-hero-word {
+  font-family: var(--ace-display); font-size: 2.05rem; font-weight: 700; color: var(--accent); letter-spacing: 0.04em;
+  text-transform: uppercase; line-height: 1; text-shadow: 0 0 24px color-mix(in srgb, var(--accent) var(--ace-glow-pct), transparent);
+}
+.ace-hero-caption { font-family: var(--ace-mono); font-size: 0.7rem; color: var(--ace-text-dim); margin-top: 6px; letter-spacing: 0.04em; }
+.ace-chips { display: flex; flex-direction: column; gap: 6px; margin-top: 18px; position: relative; z-index: 1; }
+.ace-chip {
+  display: flex; align-items: center; gap: 8px; font-size: 0.78rem; color: var(--ace-text);
+  padding: 6px 10px; background: var(--ace-well); border: 1px solid var(--ace-border);
+  border-left: 2px solid var(--c); border-radius: var(--ace-r); min-width: 0;
+}
+.ace-chip .ms { font-size: 16px; color: var(--c); flex-shrink: 0; }
+.ace-chip .sev { margin-left: auto; font-family: var(--ace-mono); font-size: 0.58rem; font-weight: 700; letter-spacing: 0.14em; color: var(--c); padding-left: 8px; }
+.ace-chip.ok { --c: var(--ace-emerald); color: var(--ace-text-dim); }
+.ace-hero-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: auto; padding-top: 16px; position: relative; z-index: 1; }
+.ace-hero-stats > div { padding: 8px 10px; background: var(--ace-well); border: 1px solid var(--ace-border); border-top: 2px solid var(--c); border-radius: var(--ace-r); min-width: 0; }
+.ace-hero-stats span { display: block; font-family: var(--ace-mono); font-size: 0.56rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ace-text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ace-hero-stats b { display: block; font-family: var(--ace-mono); font-size: 1.15rem; font-weight: 600; color: var(--ace-text); margin-top: 2px; }
+.ace-hero-stats b i { font-style: normal; font-size: 0.75rem; color: var(--ace-text-faint); margin-left: 2px; }
+.ace-hero-foot {
+  margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--ace-border); position: relative; z-index: 1;
+  font-family: var(--ace-mono); font-size: 0.66rem; color: var(--ace-text-faint); letter-spacing: 0.05em;
+}
+.ace-hero-foot b { color: var(--ace-text-dim); font-weight: 600; }
+
+/* ---------- Alert banners ---------- */
+.ace-banners { display: flex; flex-direction: column; gap: 8px; }
+.ace-banner {
+  position: relative; display: flex; align-items: center; gap: 16px; padding: 12px 18px 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--c) 55%, transparent); border-left: 4px solid var(--c);
+  border-radius: var(--ace-r);
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--c) 15%, transparent), color-mix(in srgb, var(--c) 4%, transparent) 60%, transparent),
+    var(--ace-banner-bg);
+  animation: aceBannerGlow 2.2s ease-in-out infinite;
+}
+@keyframes aceBannerGlow {
+  0%, 100% { box-shadow: var(--ace-shadow); }
+  50% { box-shadow: 0 0 24px -2px color-mix(in srgb, var(--c) 50%, transparent), var(--ace-shadow); }
+}
+.ace-banner-icon {
+  width: 42px; height: 42px; flex-shrink: 0; display: grid; place-items: center; color: var(--c); border-radius: var(--ace-r);
+  background: color-mix(in srgb, var(--c) 16%, transparent); border: 1px solid color-mix(in srgb, var(--c) 50%, transparent);
+}
+.ace-banner-icon .ms { font-size: 25px; }
+.ace-banner-kicker { font-family: var(--ace-mono); font-size: 0.6rem; letter-spacing: 0.18em; text-transform: uppercase; color: var(--c); font-weight: 700; }
+.ace-banner-title { font-family: var(--ace-display); font-size: 1rem; font-weight: 700; color: var(--ace-text); margin-top: 1px; }
+.ace-banner-text { font-size: 0.82rem; color: var(--ace-text-dim); margin-top: 2px; }
+.ace-banner-meta { margin-left: auto; font-family: var(--ace-mono); font-size: 0.72rem; font-weight: 600; color: var(--c); white-space: nowrap; padding-left: 12px; text-align: right; }
+@media (max-width: 760px) { .ace-banner-meta { display: none; } }
+
+/* ---------- Cards (keyed st.containers) ---------- */
+[class*="st-key-card_"] {
+  background: linear-gradient(180deg, var(--ace-card-a), var(--ace-card-b)); border: 1px solid var(--ace-border);
+  border-radius: var(--ace-r); box-shadow: var(--ace-shadow); padding: 14px 16px 8px; gap: 6px;
+}
+.ace-card-title { font-size: 0.7rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--ace-text-dim); }
+.ace-card-kicker { font-family: var(--ace-mono); font-size: 0.6rem; letter-spacing: 0.18em; text-transform: uppercase; color: var(--ace-cyan); }
+.ace-card-big { font-family: var(--ace-display); font-size: 1rem; font-weight: 600; color: var(--ace-text); margin-top: 2px; }
+.ace-legend { display: flex; gap: 14px; margin-top: 6px; flex-wrap: wrap; }
+.ace-legend-item { display: flex; align-items: center; gap: 6px; font-family: var(--ace-mono); font-size: 0.7rem; color: var(--ace-text-faint); white-space: nowrap; }
+.ace-legend-item i { width: 12px; height: 2px; background: var(--c); display: inline-block; box-shadow: 0 0 6px var(--c); }
+.ace-legend-item b { color: var(--ace-text); font-weight: 600; }
+
+/* ---------- Click targets ----------
+   A real (invisible) st.button is stretched over an HTML tile or room, so the whole box is
+   a native, keyboard-focusable control while the visuals stay custom HTML. */
+[class*="st-key-clk_"] { position: relative; gap: 0 !important; height: 100%; }
+[class*="st-key-clk_"] [data-testid="stElementContainer"]:has(.ace-tile, .ace-room), [class*="st-key-clk_"] [data-testid="stHtml"] { height: 100%; }
+[class*="st-key-clkbtn_"] { position: absolute !important; inset: 0; width: 100% !important; height: 100% !important; z-index: 8; margin: 0 !important; }
+[class*="st-key-clkbtn_"] > div, [class*="st-key-clkbtn_"] [data-testid="stButton"] { width: 100% !important; height: 100% !important; }
+[class*="st-key-clkbtn_"] button { width: 100% !important; height: 100% !important; min-height: 0 !important; padding: 0 !important; opacity: 0; cursor: pointer; border-radius: var(--ace-r) !important; }
+
+/* ---------- Metric detail panel (opens under the tiles) ---------- */
+[class*="st-key-close_metric_"] { display: flex; justify-content: flex-end; }
+[class*="st-key-close_metric_"] button {
+  min-height: 30px !important; padding: 2px 12px !important; border-radius: var(--ace-r) !important; box-shadow: none !important;
+  background: var(--ace-well) !important; border: 1px solid var(--ace-border) !important; color: var(--ace-text-dim) !important;
+}
+[class*="st-key-close_metric_"] button p { font-family: var(--ace-mono); font-size: 0.66rem; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; }
+[class*="st-key-close_metric_"] button:hover { color: var(--ace-text) !important; border-color: var(--ace-border-hi) !important; }
+.ace-mhead { display: flex; flex-direction: column; gap: 4px; }
+.ace-mtitle { font-family: var(--ace-display); font-size: 1.05rem; font-weight: 600; color: var(--ace-text); }
+.ace-mstats { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.ace-mstat { min-width: 86px; padding: 6px 12px; border: 1px solid var(--ace-border); background: var(--ace-well); border-radius: var(--ace-r); font-family: var(--ace-mono); }
+.ace-mstat span { display: block; font-size: 0.56rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ace-text-faint); }
+.ace-mstat b { font-size: 0.98rem; font-weight: 600; color: var(--c, var(--ace-text)); white-space: nowrap; }
+.ace-mstat b i { font-style: normal; font-size: 0.7rem; font-weight: 500; color: var(--ace-text-dim); margin-left: 3px; }
+
+/* ---------- Terminal log (dark console in both themes) ---------- */
+.ace-term {
+  border: 1px solid var(--term-border); border-radius: var(--ace-r); background: var(--term-bg); overflow: hidden;
+  box-shadow: inset 0 2px 14px rgba(0,0,0,0.8), var(--ace-shadow);
+}
+.ace-term-bar {
+  display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--term-border);
+  background: linear-gradient(180deg, var(--term-bar-a), var(--term-bar-b)); font-family: var(--ace-mono); font-size: 0.66rem; color: var(--term-faint);
+}
+.ace-term-dots { display: flex; gap: 6px; flex-shrink: 0; }
+.ace-term-dots i { width: 9px; height: 9px; border-radius: 50%; display: block; }
+.ace-term-dots i:nth-child(1) { background: rgba(244,63,94,0.7); }
+.ace-term-dots i:nth-child(2) { background: rgba(245,158,11,0.7); }
+.ace-term-dots i:nth-child(3) { background: rgba(16,185,129,0.7); }
+.ace-term-title { color: var(--term-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ace-term-right { margin-left: auto; display: flex; gap: 12px; align-items: center; white-space: nowrap; letter-spacing: 0.08em; }
+.ace-term-live { color: var(--term-emerald); display: flex; align-items: center; gap: 6px; font-weight: 700; }
+.ace-term-live .ace-dot { --c: var(--term-emerald); width: 6px; height: 6px; }
+.ace-term-body {
+  overflow-y: auto; padding: 6px 0; font-family: var(--ace-mono); font-size: 0.76rem; line-height: 1.55;
+  background-image: repeating-linear-gradient(0deg, rgba(255,255,255,0.014) 0 1px, transparent 1px 3px);
+}
+.ace-line { padding: 7px 14px 7px 12px; border-left: 2px solid transparent; }
+.ace-line + .ace-line { border-top: 1px solid rgba(42,47,61,0.35); }
+.ace-line:hover { background: rgba(255,255,255,0.025); }
+.ace-line.sev-critical { border-left-color: var(--term-rose); }
+.ace-line.sev-elevated { border-left-color: var(--term-amber); }
+.ace-line.sev-info { border-left-color: var(--term-cyan); }
+.ace-line-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.ace-t { color: var(--term-faint); }
+.ace-sev { font-size: 0.6rem; font-weight: 700; letter-spacing: 0.1em; padding: 0 5px; border: 1px solid currentColor; border-radius: 2px; }
+.ace-sev.critical { color: var(--term-rose); }
+.ace-sev.elevated { color: var(--term-amber); }
+.ace-sev.info { color: var(--term-cyan); }
+.ace-lbl { color: var(--term-label); font-weight: 600; }
+.ace-new { font-size: 0.56rem; font-weight: 800; letter-spacing: 0.14em; color: #04121A; background: var(--term-label); padding: 0 5px; border-radius: 2px; }
+.ace-payload { margin-top: 2px; word-break: break-word; color: var(--term-green); }
+.ace-payload.pl-facilio { color: var(--term-yellow); }
+.ace-payload .tree { color: var(--term-tree); }
+.ace-payload .proto { font-weight: 700; }
+.ace-payload .arrow { color: var(--term-faint); margin: 0 4px; }
+.ace-line.is-new { animation: aceNewLine 2.8s ease-out 1; }
+.ace-line.is-new .ace-lbl { text-shadow: 0 0 10px rgba(34,211,238,0.75); }
+@keyframes aceNewLine {
+  0% { background: rgba(6,182,212,0.24); box-shadow: inset 0 0 0 1px rgba(6,182,212,0.65), 0 0 22px rgba(6,182,212,0.35); }
+  100% { background: transparent; box-shadow: none; }
+}
+.ace-cursor { padding: 8px 14px; color: var(--term-faint); }
+.ace-cursor b { color: var(--term-emerald); font-weight: 600; }
+.ace-caret { display: inline-block; width: 7px; height: 13px; background: var(--term-green); vertical-align: -2px; margin-left: 4px; animation: aceBlink 1s steps(1) infinite; }
+@keyframes aceBlink { 50% { opacity: 0; } }
+@media (max-width: 640px) { .ace-term-title { display: none; } }
+
+/* Automation rules panel */
+.ace-rules { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding-bottom: 8px; }
+.ace-rule {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; padding: 9px 12px; border-radius: var(--ace-r);
+  background: var(--ace-well); border: 1px solid var(--ace-border); border-left: 2px solid var(--c);
+}
+.ace-rule.off { --c: var(--ace-off); }
+.ace-rule-name { font-size: 0.78rem; font-weight: 600; color: var(--ace-text); }
+.ace-rule.off .ace-rule-name { color: var(--ace-text-dim); }
+.ace-rule-state { font-family: var(--ace-mono); font-size: 0.6rem; letter-spacing: 0.14em; font-weight: 700; color: var(--c); display: flex; align-items: center; gap: 6px; }
+.ace-rule.off .ace-rule-state { color: var(--ace-text-faint); }
+.ace-rule-state .ace-dot { width: 6px; height: 6px; }
+.ace-rule-cond { font-family: var(--ace-mono); font-size: 0.66rem; color: var(--ace-text-faint); }
+.ace-rule-fired { font-family: var(--ace-mono); font-size: 0.62rem; color: var(--ace-text-faint); text-align: right; white-space: nowrap; }
+
+/* ---------- Blueprint floor plan ---------- */
+.st-key-bp { gap: 0 !important; border: 1px solid var(--ace-border); border-radius: var(--ace-r); background: var(--ace-bp-bg); box-shadow: var(--ace-shadow); }
+.ace-bp-bar {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 9px 14px;
+  border-bottom: 1px solid var(--ace-border); background: linear-gradient(180deg, var(--ace-bp-bar-a), var(--ace-bp-bar-b));
+  font-family: var(--ace-mono); font-size: 0.64rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--ace-text-faint);
+}
+.ace-bp-bar b { color: var(--ace-cyan); font-weight: 600; }
+.st-key-bp_canvas {
+  gap: 0 !important; position: relative; padding: 36px 30px 30px 40px; background-color: var(--ace-bp-canvas);
+  background-image:
+    linear-gradient(var(--ace-bp-grid-major) 1px, transparent 1px),
+    linear-gradient(90deg, var(--ace-bp-grid-major) 1px, transparent 1px),
+    linear-gradient(var(--ace-bp-grid-minor) 1px, transparent 1px),
+    linear-gradient(90deg, var(--ace-bp-grid-minor) 1px, transparent 1px);
+  background-size: 96px 96px, 96px 96px, 16px 16px, 16px 16px;
+  background-position: -1px -1px;
+}
+/* The decorations are absolutely placed against the canvas, so their wrapper must not be a positioning context. */
+.st-key-bp_canvas [data-testid="stElementContainer"]:has(.ace-bp-dim) { position: static !important; height: 0; min-height: 0; }
+.ace-bp-dim { position: absolute; display: flex; align-items: center; gap: 8px; font-family: var(--ace-mono); font-size: 0.58rem; letter-spacing: 0.12em; color: var(--ace-bp-label); }
+.ace-bp-dim i { flex: 1; background: var(--ace-bp-ink); opacity: 0.8; }
+.ace-bp-dim.top { top: 12px; left: 40px; right: 30px; }
+.ace-bp-dim.top i { height: 1px; }
+.ace-bp-dim.side { left: 12px; top: 36px; bottom: 30px; flex-direction: column; }
+.ace-bp-dim.side i { width: 1px; }
+.ace-bp-dim.side span { writing-mode: vertical-rl; transform: rotate(180deg); }
+.ace-bp-compass {
+  position: absolute; right: 8px; top: 6px; font-family: var(--ace-mono); font-size: 0.6rem; font-weight: 700;
+  color: var(--ace-bp-label); display: flex; flex-direction: column; align-items: center; line-height: 1;
+}
+.ace-bp-compass .ms { font-size: 16px; color: var(--ace-cyan); }
+.st-key-bp_plan {
+  font-size: calc(16px * var(--bp-z, 1)); /* zoom: every size inside the plan is in em */
+  display: grid !important; gap: 6px !important; padding: 6px; position: relative;
+  grid-template-columns: 1.3fr repeat(6, minmax(0, 1fr)) 1.3fr;
+  grid-template-rows: calc(92px * var(--bp-z, 1)) calc(150px * var(--bp-z, 1)) calc(86px * var(--bp-z, 1)) calc(26px * var(--bp-z, 1)) calc(86px * var(--bp-z, 1)) calc(92px * var(--bp-z, 1));
+  grid-template-areas:
+    "o1 o1 o1 o1 o2 o2 o2 o2"
+    "o3 lf lf lf lf lf lf o4"
+    "o3 m1 m1 m2 m2 m3 m3 o4"
+    "o3 hw hw hw hw hw hw o4"
+    "o3 m4 m4 m5 m5 m6 m6 o4"
+    "o5 o5 o5 o5 o6 o6 o6 o6";
+  border: 2px solid var(--ace-bp-ink); outline: 1px solid var(--ace-bp-ink-faint); outline-offset: 5px;
+  background: var(--ace-bp-plan-bg);
+}
+.st-key-bp_plan > * { min-width: 0; min-height: 0; height: 100%; }
+.st-key-bp_plan > *:has(.ace-hall) { grid-area: hw; }
+.ace-room {
+  position: relative; min-width: 0; padding: 0.5em 0.625em; display: flex; flex-direction: column; justify-content: space-between;
+  height: 100%; border-radius: var(--ace-r); cursor: pointer;
+  background: linear-gradient(180deg, var(--ace-room-a), var(--ace-room-b));
+  border: 1px solid color-mix(in srgb, var(--c) 50%, var(--ace-border));
+  box-shadow:
+    inset 0 0 0 1px var(--ace-room-edge),
+    inset 0 0 24px color-mix(in srgb, var(--c) var(--ace-room-tint), transparent),
+    0 0 12px -4px color-mix(in srgb, var(--c) 40%, transparent);
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+/* The hovered room is raised as a whole (not the room div itself) so the click-target button always stays on top of it. */
+.st-key-bp_plan [class*="st-key-clk_"]:hover { z-index: 30; }
+[class*="st-key-clk_"]:hover .ace-room {
+  transform: translateY(-3px); border-color: var(--c);
+  box-shadow:
+    inset 0 0 0 1px var(--ace-room-edge),
+    inset 0 0 32px color-mix(in srgb, var(--c) calc(var(--ace-room-tint) * 2), transparent),
+    0 16px 30px -10px var(--ace-room-lift),
+    0 0 22px -2px color-mix(in srgb, var(--c) 55%, transparent);
+}
+.ace-room.sev { animation: aceRoomAlarm 1.8s ease-in-out infinite; }
+@keyframes aceRoomAlarm {
+  50% { box-shadow: inset 0 0 36px color-mix(in srgb, var(--c) 34%, transparent), 0 0 26px -2px color-mix(in srgb, var(--c) 75%, transparent); }
+}
+.ace-room.sel { outline: 1px dashed var(--ace-cyan); outline-offset: 3px; }
+.ace-room.sel::after {
+  content: "SELECTED"; position: absolute; top: -8px; right: 8px; padding: 1px 5px;
+  font-family: var(--ace-mono); font-size: 0.5rem; font-weight: 800; letter-spacing: 0.14em;
+  background: var(--ace-cyan); color: #FFFFFF;
+}
+.ace-room-top { display: flex; justify-content: space-between; align-items: center; gap: 0.375em; }
+.ace-room-id { font-family: var(--ace-mono); font-size: 0.56em; letter-spacing: 0.12em; color: var(--ace-text-faint); }
+.ace-room-led { width: 0.4375em; height: 0.4375em; background: var(--c); box-shadow: 0 0 8px var(--c); flex-shrink: 0; }
+.ace-room-name { font-family: var(--ace-display); font-size: 0.82em; font-weight: 600; color: var(--ace-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ace-room-meta { display: flex; flex-wrap: wrap; gap: 0 0.625em; max-height: 1.45em; font-family: var(--ace-mono); font-size: 0.66em; color: var(--ace-text-dim); white-space: nowrap; overflow: hidden; }
+.ace-room-meta .ms { font-size: 1.2em; color: var(--ace-text-faint); margin-right: 0.2em; vertical-align: -0.15em; }
+.ace-room-meta .b { color: var(--c); font-weight: 600; }
+.ace-hall {
+  height: 100%; display: flex; align-items: center; justify-content: center; gap: 0.875em; min-width: 0; overflow: hidden;
+  border: 1px dashed var(--ace-bp-ink); font-family: var(--ace-mono); font-size: 0.56em; white-space: nowrap;
+  letter-spacing: 0.34em; color: var(--ace-bp-label);
+}
+.ace-hall .ms { font-size: 0.875em; color: var(--ace-bp-label); }
+.ace-loft { display: flex; align-items: center; gap: 1.375em; flex: 1; padding-top: 0.375em; min-width: 0; }
+.ace-tables { display: grid; grid-template-columns: repeat(4, 2em); gap: 0.875em 1em; flex-shrink: 0; }
+.ace-table { width: 2em; height: 0.9375em; border: 1px solid var(--ace-bp-ink); background: var(--ace-hover-bg); position: relative; }
+.ace-table::before, .ace-table::after { content: ""; position: absolute; left: 0.4375em; right: 0.4375em; height: 0.1875em; border: 1px solid var(--ace-bp-ink); opacity: 0.75; }
+.ace-table::before { top: -0.375em; }
+.ace-table::after { bottom: -0.375em; }
+.ace-loft-stats { flex: 1; display: flex; flex-direction: column; gap: 0.5em; min-width: 0; }
+.ace-cap-label { font-family: var(--ace-mono); font-size: 0.58em; letter-spacing: 0.12em; color: var(--ace-text-faint); display: flex; justify-content: space-between; }
+.ace-cap-bar { height: 0.25em; background: var(--ace-bg-inset); border: 1px solid var(--ace-border); margin-top: 0.25em; }
+.ace-cap-bar i { display: block; height: 100%; background: var(--c); box-shadow: 0 0 8px var(--c); }
+/* Blueprint responsiveness keys off the plan's own width (container queries),
+   so it adapts identically whether the sidebar is open or collapsed. */
+.st-key-bp { container-type: inline-size; }
+@container (max-width: 900px) {
+  .ace-tables { grid-template-columns: repeat(4, 1.25em); gap: 0.75em 0.625em; }
+  .ace-table { width: 1.25em; }
+  .ace-table::before, .ace-table::after { left: 0.25em; right: 0.25em; }
+}
+@container (max-width: 640px) {
+  .st-key-bp_canvas { padding: 30px 14px 16px 30px; }
+  .st-key-bp_plan { grid-template-columns: 1fr repeat(6, minmax(0, 1fr)) 1fr; grid-template-rows: calc(70px * var(--bp-z, 1)) calc(110px * var(--bp-z, 1)) calc(70px * var(--bp-z, 1)) calc(22px * var(--bp-z, 1)) calc(70px * var(--bp-z, 1)) calc(70px * var(--bp-z, 1)); }
+  .ace-room { padding: 0.375em 0.4375em; }
+  .ace-room-meta, .ace-tables, .ace-hall .ms { display: none; }
+  .ace-loft .ace-room-meta { display: flex; }
+  .ace-hall { letter-spacing: 0.2em; }
+}
+@container (max-width: 560px) {
+  /* Room names would truncate ("Meeting R…"): promote the room code instead. */
+  .ace-room:not(:has(.ace-loft)) .ace-room-name { display: none; }
+  .ace-room-id { font-size: 0.66em; font-weight: 700; color: var(--ace-text); letter-spacing: 0.06em; }
+  .ace-hall span.t { display: none; }
+  .ace-bp-legend .hint { display: none; }
+}
+.ace-tip {
+  position: absolute; left: 6px; bottom: calc(100% + 10px); min-width: 214px; padding: 10px 12px; z-index: 40;
+  background: var(--ace-tip-bg); border: 1px solid color-mix(in srgb, var(--c) 70%, transparent); border-radius: var(--ace-r);
+  box-shadow: 0 18px 40px -12px var(--ace-tip-shadow), 0 0 18px -6px var(--c);
+  opacity: 0; visibility: hidden; transform: translateY(4px); pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s;
+}
+[class*="st-key-clk_"]:hover .ace-room .ace-tip { opacity: 1; visibility: visible; transform: translateY(0); }
+.ace-room.tip-down .ace-tip { bottom: auto; top: calc(100% + 10px); transform: translateY(-4px); }
+[class*="st-key-clk_"]:hover .ace-room.tip-down .ace-tip { transform: translateY(0); }
+.ace-room.tip-right .ace-tip { left: auto; right: 6px; }
+.ace-tip-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--ace-border); }
+.ace-tip-name { font-family: var(--ace-display); font-weight: 600; font-size: 0.84rem; color: var(--ace-text); white-space: nowrap; }
+.ace-tip-band { font-family: var(--ace-mono); font-size: 0.58rem; font-weight: 700; letter-spacing: 0.12em; color: var(--c); border: 1px solid var(--c); padding: 0 5px; white-space: nowrap; }
+.ace-tip-row { display: flex; justify-content: space-between; gap: 18px; font-family: var(--ace-mono); font-size: 0.72rem; color: var(--ace-text-faint); line-height: 1.75; white-space: nowrap; }
+.ace-tip-row b { color: var(--ace-text); font-weight: 600; }
+.ace-bp-legend {
+  display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 14px; border-top: 1px solid var(--ace-border);
+  font-family: var(--ace-mono); font-size: 0.64rem; color: var(--ace-text-faint); letter-spacing: 0.08em; text-transform: uppercase;
+}
+.ace-bp-legend span { display: flex; align-items: center; gap: 6px; }
+.ace-bp-legend i { width: 9px; height: 9px; background: var(--c); box-shadow: 0 0 6px var(--c); }
+.ace-bp-legend .hint { margin-left: auto; text-transform: none; letter-spacing: 0.02em; }
+
+/* ---------- Floor-plan resizer: width handle + zoom (state lives in two CSS variables set by the controller) ---------- */
+.st-key-bp { position: relative; }
+.st-key-bp [data-testid="stElementContainer"]:has(.ace-bp-bar) { position: static !important; }
+@media (min-width: 1101px) {
+  .st-key-zone_layout [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:first-child {
+    flex: 0 0 var(--bp-w, 71.5%) !important; width: var(--bp-w, 71.5%) !important; max-width: 100%; min-width: 0 !important;
+  }
+  .st-key-zone_layout [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:last-child {
+    flex: 1 1 12rem !important; width: auto !important; min-width: 12rem !important;
+  }
+}
+.ace-bp-handle {
+  position: absolute; z-index: 20; top: 0; bottom: 0; right: -17px; width: 22px; display: flex; align-items: center; justify-content: center;
+  cursor: col-resize; touch-action: none; outline: none;
+}
+.ace-bp-handle i {
+  width: 4px; height: 56px; border-radius: 2px; background: var(--ace-border-hi);
+  background-image: radial-gradient(circle, var(--ace-text-faint) 1px, transparent 1.5px); background-size: 4px 8px; background-position: center;
+  transition: background-color 0.15s, box-shadow 0.15s, height 0.15s;
+}
+.ace-bp-handle:hover i, .ace-bp-handle:focus-visible i, body.ace-bp-dragging .ace-bp-handle i {
+  height: 84px; background-color: var(--ace-cyan); box-shadow: 0 0 12px -1px var(--ace-cyan);
+}
+@media (max-width: 1100px) { .ace-bp-handle { display: none; } }
+body.ace-bp-dragging, body.ace-bp-dragging * { cursor: col-resize !important; user-select: none !important; }
+body.ace-bp-dragging .st-key-bp_plan { pointer-events: none; }
+body.ace-bp-dragging .ace-room { transition: none !important; }
+.ace-bp-bar .tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.ace-bp-bar .tools button {
+  width: 24px; height: 22px; padding: 0; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  border: 1px solid var(--ace-border); background: var(--ace-well); color: var(--ace-text-dim); border-radius: var(--ace-r);
+  font-family: var(--ace-mono); font-size: 0.8rem; line-height: 1; transition: color 0.15s, border-color 0.15s;
+}
+.ace-bp-bar .tools button.wide { width: auto; padding: 0 8px; font-size: 0.6rem; letter-spacing: 0.12em; text-transform: uppercase; }
+.ace-bp-bar .tools button:hover { color: var(--ace-cyan); border-color: var(--ace-cyan); }
+.ace-bp-bar .tools button:focus-visible { outline: 2px solid var(--ace-cyan); outline-offset: 1px; }
+.ace-bp-bar .tools .lbl { min-width: 34px; text-align: center; color: var(--ace-text); font-weight: 600; letter-spacing: 0.04em; }
+.ace-bp-bar input[type="range"] { width: 88px; height: 18px; margin: 0; accent-color: var(--ace-cyan); cursor: pointer; background: transparent; }
+.ace-bp-bar .sep { width: 1px; height: 14px; background: var(--ace-border); margin: 0 4px; }
+
+/* Zone layout: the control panel stacks under the blueprint on tablet widths. */
+@media (max-width: 1100px) {
+  .st-key-zone_layout [data-testid="stHorizontalBlock"] { flex-wrap: wrap !important; }
+  .st-key-zone_layout [data-testid="stColumn"] { flex: 1 1 100% !important; width: 100% !important; min-width: 100% !important; }
+}
+
+/* Zone summary panel */
+.ace-dist { display: flex; height: 8px; gap: 2px; margin: 10px 0 10px; }
+.ace-dist i { background: var(--c); box-shadow: 0 0 8px -2px var(--c); }
+.ace-dist-legend { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 14px; font-family: var(--ace-mono); font-size: 0.68rem; color: var(--ace-text-faint); }
+.ace-dist-legend span { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ace-dist-legend i { width: 8px; height: 8px; background: var(--c); }
+.ace-dist-legend b { margin-left: auto; color: var(--ace-text); font-weight: 600; }
+.ace-hot { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--ace-border); }
+.ace-hot-title { font-family: var(--ace-mono); font-size: 0.6rem; letter-spacing: 0.16em; color: var(--ace-text-faint); text-transform: uppercase; margin-bottom: 8px; }
+.ace-hot-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; font-size: 0.76rem; color: var(--ace-text); margin-bottom: 9px; }
+.ace-hot-row .s { font-family: var(--ace-mono); color: var(--c); font-weight: 600; font-size: 0.72rem; }
+.ace-hot-bar { grid-column: 1 / -1; height: 3px; background: var(--ace-bg-inset); }
+.ace-hot-bar i { display: block; height: 100%; background: var(--c); box-shadow: 0 0 6px var(--c); }
+
+/* ---------- Industrial control modules ---------- */
+[class*="st-key-ctl_"] {
+  position: relative; padding: 14px; gap: 12px; border-radius: var(--ace-r);
+  background: linear-gradient(180deg, var(--ace-card-a), var(--ace-card-b)); border: 1px solid var(--ace-border); box-shadow: var(--ace-shadow);
+}
+[class*="st-key-ctl_"]::before {
+  content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+  background: linear-gradient(90deg, var(--accent), transparent 70%);
+}
+.st-key-ctl_filter { --accent: var(--ace-amber); }
+.st-key-ctl_recal { --accent: var(--ace-cyan); }
+.st-key-ctl_clean { --accent: var(--ace-rose); }
+.ace-ctl { display: flex; gap: 12px; align-items: flex-start; min-width: 0; }
+.ace-ctl-icon {
+  width: 40px; height: 40px; flex-shrink: 0; display: grid; place-items: center; color: var(--accent); border-radius: var(--ace-r);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--ace-border)); background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.ace-ctl-icon .ms { font-size: 22px; }
+.ace-ctl-title { font-weight: 600; font-size: 0.9rem; color: var(--ace-text); }
+.ace-ctl-sub { font-size: 0.74rem; color: var(--ace-text-faint); margin-top: 2px; }
+.ace-led { margin-left: auto; display: flex; align-items: center; gap: 6px; font-family: var(--ace-mono); font-size: 0.58rem; font-weight: 700; letter-spacing: 0.14em; color: var(--lc); white-space: nowrap; }
+.ace-led i { width: 7px; height: 7px; background: var(--lc); box-shadow: 0 0 8px var(--lc); }
+.ace-led.off { --lc: var(--ace-led-off); }
+.ace-led.off i { box-shadow: none; }
+.ace-ctl-gauge { margin-top: 12px; font-family: var(--ace-mono); font-size: 0.66rem; color: var(--ace-text-faint); display: flex; justify-content: space-between; gap: 8px; letter-spacing: 0.06em; }
+.ace-ctl-gauge span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ace-ctl-gauge b { color: var(--ace-text); }
+.ace-ctl-bar { height: 5px; background: var(--ace-bg-inset); border: 1px solid var(--ace-border); margin-top: 5px; position: relative; }
+.ace-ctl-bar i { display: block; height: 100%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.ace-ctl-bar.off i { background: var(--ace-off); box-shadow: none; }
+
+[class*="st-key-ctl_"] button {
+  min-height: 48px; border-radius: var(--ace-r) !important; color: var(--ace-btn-text) !important;
+  background: linear-gradient(180deg, var(--ace-btn-a) 0%, var(--ace-btn-b) 46%, var(--ace-btn-c) 54%, var(--ace-btn-d) 100%) !important;
+  border: 1px solid var(--ace-btn-border) !important; border-top-color: var(--ace-btn-border-top) !important; border-bottom-color: var(--ace-btn-border-bottom) !important;
+  box-shadow: inset 0 1px 0 var(--ace-btn-hi), inset 0 -2px 0 rgba(0,0,0,0.12), var(--ace-shadow) !important;
+  transition: border-color 0.15s, box-shadow 0.15s, transform 0.06s, color 0.15s;
+}
+[class*="st-key-ctl_"] button p {
+  font-family: var(--ace-mono); font-size: 0.74rem; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase;
+}
+[class*="st-key-ctl_"] button [data-testid="stIconMaterial"] { color: var(--accent); }
+[class*="st-key-ctl_"] button:hover:not(:disabled) {
+  color: var(--ace-btn-hover-text) !important; border-color: var(--accent) !important;
+  box-shadow:
+    inset 0 1px 0 var(--ace-btn-hi), inset 0 -2px 0 rgba(0,0,0,0.12),
+    0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent),
+    0 0 22px -4px color-mix(in srgb, var(--accent) 70%, transparent) !important;
+}
+[class*="st-key-ctl_"] button:active:not(:disabled) {
+  transform: translateY(1px); background: linear-gradient(180deg, var(--ace-btn-press-a), var(--ace-btn-press-b)) !important;
+  box-shadow: inset 0 3px 8px var(--ace-btn-press-shadow) !important;
+}
+[class*="st-key-ctl_"] button:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+[class*="st-key-ctl_"] button:disabled {
+  color: var(--ace-btn-dis-text) !important; cursor: not-allowed; border-color: var(--ace-btn-dis-border) !important;
+  background: repeating-linear-gradient(-45deg, var(--ace-btn-dis-a) 0 6px, var(--ace-btn-dis-b) 6px 12px) !important;
+  box-shadow: inset 0 1px 6px rgba(0,0,0,0.12) !important;
+}
+[class*="st-key-ctl_"] button:disabled [data-testid="stIconMaterial"] { color: var(--ace-btn-dis-text); }
+
+/* ---------- Native widgets, re-skinned so both themes are consistent ---------- */
+[data-testid="stWidgetLabel"] p { font-size: 0.78rem; font-weight: 500; color: var(--ace-label) !important; }
+[data-testid="stWidgetLabel"] [data-testid="stIconMaterial"] { color: var(--ace-cyan); }
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color: var(--ace-text-faint) !important; }
+[data-baseweb="select"] > div {
+  background-color: var(--ace-input-bg) !important; border-color: var(--ace-border) !important;
+  font-family: var(--ace-mono); font-size: 0.82rem; color: var(--ace-text) !important;
+}
+[data-baseweb="select"] div, [data-baseweb="select"] input { color: var(--ace-text) !important; }
+[data-baseweb="select"] svg { color: var(--ace-text-dim) !important; }
+/* Select dropdown (virtualized list in a portal). Scoped with :has() so help
+   tooltips, which also render in baseweb popovers, keep their native styling. */
+[data-baseweb="popover"]:has([data-testid="stSelectboxVirtualDropdown"]),
+[data-baseweb="popover"]:has([data-testid="stSelectboxVirtualDropdown"]) > div,
+[data-testid="stSelectboxVirtualDropdown"] {
+  background: var(--ace-surface) !important; color: var(--ace-text) !important;
+}
+[data-baseweb="popover"]:has([data-testid="stSelectboxVirtualDropdown"]) {
+  border: 1px solid var(--ace-border); box-shadow: var(--ace-shadow-lg); border-radius: var(--ace-r);
+}
+[data-testid="stSelectboxVirtualDropdown"] li[role="option"] { color: var(--ace-text) !important; font-family: var(--ace-mono); font-size: 0.8rem; }
+[data-testid="stSelectboxVirtualDropdown"] li[role="option"]:hover,
+[data-testid="stSelectboxVirtualDropdown"] li[aria-selected="true"] { background: var(--ace-hover-bg) !important; }
+[data-testid="stCheckbox"] p { color: var(--ace-label) !important; font-size: 0.8rem; }
+/* st.toggle: track = label's first div, knob = its child. */
+.st-key-drive_with_sidebar label > div:first-child { background-color: var(--ace-border-hi) !important; }
+.st-key-drive_with_sidebar label:has(input:checked) > div:first-child { background-color: var(--ace-cyan) !important; }
+.st-key-drive_with_sidebar label > div:first-child > div { background-color: #FFFFFF !important; box-shadow: 0 1px 3px rgba(0,0,0,0.3); }
+[data-testid="stTooltipIcon"], [data-testid="stTooltipHoverTarget"] svg { color: var(--ace-text-faint) !important; }
+[data-testid="stSidebarCollapseButton"] button, [data-testid="stExpandSidebarButton"] { color: var(--ace-text-dim) !important; }
+
+/* ---------- Sidebar ---------- */
+section[data-testid="stSidebar"] { background: linear-gradient(180deg, var(--ace-sidebar-a) 0%, var(--ace-sidebar-b) 100%) !important; border-right: 1px solid var(--ace-border); }
+section[data-testid="stSidebar"] > div { background: transparent !important; }
+[data-testid="stSidebarUserContent"] { padding-top: 0 !important; }
+[data-testid="stSidebar"] [data-testid="stExpander"] details {
+  border: 1px solid var(--ace-border) !important; border-radius: var(--ace-r); box-shadow: var(--ace-shadow);
+  background: linear-gradient(180deg, var(--ace-exp-a), var(--ace-exp-b)) !important;
+}
+[data-testid="stSidebar"] [data-testid="stExpander"] summary { color: var(--ace-text) !important; background: transparent !important; }
+[data-testid="stSidebar"] [data-testid="stExpander"] summary:hover { background: var(--ace-hover-bg); }
+[data-testid="stSidebar"] [data-testid="stExpander"] summary p {
+  font-family: var(--ace-mono); font-size: 0.7rem; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--ace-text) !important;
+}
+[data-testid="stSidebar"] [data-testid="stExpander"] summary [data-testid="stIconMaterial"] { color: var(--ace-cyan) !important; }
+[data-testid="stSidebar"] [data-testid="stExpander"] summary svg { color: var(--ace-text-dim) !important; }
+[data-testid="stSidebar"] [data-testid="stExpanderDetails"] { border-top: 1px solid var(--ace-border); background: transparent !important; }
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] { font-family: var(--ace-mono); font-size: 0.64rem; letter-spacing: 0.04em; }
+[data-testid="stSlider"] [role="slider"] {
+  background: var(--ace-surface) !important; border: 2px solid var(--ace-cyan) !important; border-radius: 2px !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ace-cyan) 16%, transparent), 0 0 12px color-mix(in srgb, var(--ace-cyan) 50%, transparent) !important;
+}
+[data-testid="stSliderThumbValue"] { font-family: var(--ace-mono); font-weight: 600; color: var(--ace-cyan-hi) !important; }
+[data-testid="stSliderTickBar"], [data-testid="stSliderTickBar"] p { font-family: var(--ace-mono); font-size: 0.62rem; color: var(--ace-text-faint) !important; }
+
+/* Sidebar top: the built-in header strip only holds the collapse arrow, so let it float
+   in the corner and start the sidebar content at the very top. The label is centred on the
+   header's title row and the panels follow closely beneath it. */
+[data-testid="stSidebarHeader"] { height: 0 !important; min-height: 0 !important; padding: 0 !important; overflow: visible !important; }
+[data-testid="stSidebarCollapseButton"] { position: absolute !important; top: 14px; right: 12px; z-index: 3; }
+[data-testid="stSidebarUserContent"] { padding-top: 0 !important; }
+.ace-sb-brand { box-sizing: border-box; height: 72px; margin: -14px 0 -4px; display: flex; align-items: center; border-bottom: 1px solid var(--ace-border); }
+.ace-sb-sub { font-family: var(--ace-mono); font-size: 0.64rem; font-weight: 600; letter-spacing: 0.16em; color: var(--ace-text-dim); text-transform: uppercase; }
+.ace-live { border: 1px solid var(--ace-border); background: var(--ace-well); padding: 10px 12px; margin: 2px 0 14px; border-radius: var(--ace-r); font-family: var(--ace-mono); font-size: 0.66rem; --c: var(--ace-emerald); }
+.ace-live.warn { --c: var(--ace-amber); }
+.ace-live .h { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; color: var(--ace-text-faint); letter-spacing: 0.16em; font-size: 0.58rem; text-transform: uppercase; }
+.ace-live .st { display: flex; align-items: center; gap: 6px; color: var(--c); font-weight: 700; letter-spacing: 0.1em; }
+.ace-live .st i { width: 6px; height: 6px; background: var(--c); box-shadow: 0 0 6px var(--c); flex-shrink: 0; }
+.ace-live .row { display: flex; justify-content: space-between; gap: 8px; color: var(--ace-text-dim); line-height: 1.9; }
+.ace-live .row b { color: var(--ace-text); font-weight: 600; text-align: right; overflow-wrap: anywhere; min-width: 0; }
+.ace-live .h span:last-child { flex-shrink: 0; }
+.ace-live .why { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--ace-border); color: var(--ace-text-dim); line-height: 1.5; }
+.ace-sb-links { border: 1px solid var(--ace-border); background: var(--ace-well); padding: 10px 12px; border-radius: var(--ace-r); font-family: var(--ace-mono); font-size: 0.66rem; }
+.ace-sb-links .h { color: var(--ace-text-faint); letter-spacing: 0.16em; font-size: 0.58rem; margin-bottom: 6px; }
+.ace-sb-links .row { display: flex; justify-content: space-between; align-items: center; color: var(--ace-text-dim); line-height: 1.95; }
+.ace-sb-links .ok { color: var(--ace-emerald); display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.ace-sb-links .ok i { width: 6px; height: 6px; background: var(--ace-emerald); box-shadow: 0 0 6px var(--ace-emerald); }
+
+/* ---------- Footer ---------- */
+.ace-footer {
+  display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 18px; padding-top: 12px;
+  border-top: 1px solid var(--ace-border); font-family: var(--ace-mono); font-size: 0.6rem; letter-spacing: 0.14em;
+  color: var(--ace-text-faint); text-transform: uppercase;
+}
+"""
+
+
+def inject_global_css() -> None:
+    """Active palette + terminal palette as CSS custom properties, then the stylesheet."""
+    ace_vars = "\n".join(f"  --ace-{key.replace('_', '-')}: {value};" for key, value in T.items())
+    term_vars = "\n".join(f"  --term-{key.replace('_', '-')}: {value};" for key, value in TERM.items())
+    # Each room's click-target wrapper takes its slot in the blueprint grid.
+    room_areas = "".join(
+        f".st-key-bp_plan > *:has(.st-key-clk_room_{zid}) {{ grid-area: {area}; }}\n" for zid, area in _BLUEPRINT_AREA.items()
+    )
+    st.html(
+        "<style>\n:root {\n"
+        f"{ace_vars}\n{term_vars}\n"
+        "  --ace-r: 2px;\n  --bp-w: 71.5%;\n  --bp-z: 1;\n"
+        "  --ace-mono: 'JetBrains Mono', 'Roboto Mono', ui-monospace, monospace;\n"
+        "  --ace-display: 'Space Grotesk', 'Inter', sans-serif;\n"
+        "}\n"
+        f"{room_areas}{_GLOBAL_CSS}</style>"
+    )
+
+
+# --------------------------------------------------------------------------
+# Small HTML helpers
+# --------------------------------------------------------------------------
+
+
+def _rgba(hex_color: str, alpha: float) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i : i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+def _esc(value) -> str:
+    return html.escape(str(value))
+
+
+def _floor_text(value: float) -> str:
+    """Integer display for scores/indices. Floors (not rounds) so a shown number
+    always agrees with the band/threshold it sits in: every boundary in the app
+    is "x >= N" or "x < N", and floor preserves both (39.6 shows 39 · Low, not 40 · Low)."""
+    return str(int(np.floor(value)))
+
+
+def _icon(name: str) -> str:
+    return f'<span class="ms">{name}</span>'
+
+
+def _level_color(value: float, warn: float, crit: float) -> str:
+    """Cyan when nominal, amber past `warn`, rose past `crit` (higher = worse)."""
+    if value >= crit:
+        return T["rose"]
+    if value >= warn:
+        return T["amber"]
+    return T["cyan"]
+
+
+def _bpi_color(bpi: float) -> str:
+    return T["emerald"] if bpi >= 85 else T["amber"] if bpi >= 70 else T["rose"]
+
+
+def _health_color(rating: float) -> str:
+    return T["emerald"] if rating >= 70 else T["amber"] if rating >= 45 else T["rose"]
+
+
+def _zone_code(zone: dict) -> str:
+    if zone["type"] == "loft":
+        return "LF-01"
+    prefix = "OF" if zone["type"] == "office" else "MR"
+    return f"{prefix}-{zone['id'].rsplit('_', 1)[-1].zfill(2)}"
+
+
+@st.cache_data(show_spinner=False)
+def load_logo_b64(path_str: str, mtime: float, for_dark_bg: bool) -> str:
+    """Medad logo as base64 PNG. On dark backgrounds the navy wordmark is
+    recolored to off-white (teal swoosh kept); on light backgrounds the
+    original artwork is used untouched.
+
+    `mtime` is only part of the cache key so a replaced logo file is picked up.
+    """
+    if not for_dark_bg:
+        return base64.b64encode(Path(path_str).read_bytes()).decode()
+    img = Image.open(path_str).convert("RGBA")
+    px = np.array(img).astype(np.int16)
+    r, g, b, a = px[..., 0], px[..., 1], px[..., 2], px[..., 3]
+    is_teal = ((g - r) > 40) & ((b - r) > 40)
+    wordmark = (a > 0) & ~is_teal
+    px[wordmark, 0], px[wordmark, 1], px[wordmark, 2] = 236, 240, 247
+    buf = io.BytesIO()
+    Image.fromarray(px.astype(np.uint8), "RGBA").save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _smooth_path(points: list) -> str:
+    """Catmull-Rom -> cubic Bézier path through the given (x, y) points."""
+    d = f"M{points[0][0]:.2f},{points[0][1]:.2f}"
+    for i in range(len(points) - 1):
+        p0 = points[i - 1] if i > 0 else points[i]
+        p1, p2 = points[i], points[i + 1]
+        p3 = points[i + 2] if i + 2 < len(points) else p2
+        c1 = (p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6)
+        c2 = (p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6)
+        d += f" C{c1[0]:.2f},{c1[1]:.2f} {c2[0]:.2f},{c2[1]:.2f} {p2[0]:.2f},{p2[1]:.2f}"
+    return d
+
+
+def sparkline_svg(values, color: str, uid: str, fill_alpha: float = 0.34) -> str:
+    """Sparkline with a gradient area fading to transparent, as a data-URI <img>.
+
+    st.html sanitizes inline <svg>, so the SVG is shipped as an image instead —
+    which also keeps each sparkline's gradient id isolated in its own document.
+    Non-finite samples are dropped so a bad reading can never break the path.
+    """
+    vals = [float(v) for v in values if v is not None and np.isfinite(v)] or [0.0]
+    if len(vals) == 1:
+        vals = vals * 2
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 1e-9:
+        lo, hi = lo - 1, hi + 1
+    w, h, pad = 100.0, 32.0, 4.0
+    step = w / (len(vals) - 1)
+    pts = [(i * step, pad + (hi - v) / (hi - lo) * (h - 2 * pad)) for i, v in enumerate(vals)]
+    line = _smooth_path(pts)
+    area = f"{line} L{w:.2f},{h:.2f} L0,{h:.2f} Z"
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.0f} {h:.0f}" preserveAspectRatio="none">'
+        f'<defs><linearGradient id="{uid}" x1="0" y1="0" x2="0" y2="1">'
+        f'<stop offset="0%" stop-color="{color}" stop-opacity="{fill_alpha}"/>'
+        f'<stop offset="100%" stop-color="{color}" stop-opacity="0"/></linearGradient></defs>'
+        f'<path d="{area}" fill="url(#{uid})"/>'
+        f'<path d="{line}" fill="none" stroke="{color}" stroke-width="1.6" stroke-linejoin="round" '
+        f'stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>'
+    )
+    return f'<img alt="" src="data:image/svg+xml;base64,{base64.b64encode(svg.encode()).decode()}"/>'
+
+
+def _delta_html(cur: float, prev: float, unit: str = "", better: str | None = None, decimals: int = 0) -> str:
+    """Delta pill vs the previous tick. `better` is 'up', 'down' or None (neutral)."""
+    diff = cur - prev
+    if not np.isfinite(diff) or abs(diff) < 0.5 * 10 ** (-decimals):
+        return '<span class="ace-delta flat">● steady</span><span class="ace-delta-note">vs last tick</span>'
+    arrow = "▲" if diff > 0 else "▼"
+    if better is None:
+        cls = "neutral"
+    else:
+        cls = "good" if (diff > 0) == (better == "up") else "bad"
+    pct = f"{diff / prev * 100:+.1f}% " if abs(prev) > 1e-9 else ""
+    return (
+        f'<span class="ace-delta {cls}">{arrow} {abs(diff):.{decimals}f}{unit}</span>'
+        f'<span class="ace-delta-note">{pct}vs last tick</span>'
+    )
+
+
+def kpi_tile_html(*, label: str, icon: str, value: str, unit: str, accent: str, spark_values, spark_uid: str,
+                  delta_html: str, tag: str = "", tag_is_band: bool = False, chart: str | None = None,
+                  active_chart: str | None = None) -> str:
+    """`chart` marks the tile as clickable (it opens that metric's chart); `active_chart` is the open one."""
+    tag_html = f'<span class="ace-tile-tag{" band" if tag_is_band else ""}">{_esc(tag)}</span>' if tag else ""
+    open_html = f'<span class="open">{_icon("monitoring")}</span>' if chart is not None else ""
+    act = " act" if chart is not None and chart == active_chart else ""
+    return (
+        f'<div class="ace-tile{act}" style="--accent:{accent}">'
+        f'<div class="ace-tile-head">{_icon(icon)}<span class="ace-tile-label">{_esc(label)}</span>{tag_html}</div>'
+        f'<div class="ace-tile-value">{value}<span class="u">{_esc(unit)}</span>{open_html}</div>'
+        f'<div class="ace-tile-foot">{delta_html}</div>'
+        f'<div class="ace-spark">{sparkline_svg(spark_values, accent, spark_uid)}</div>'
+        "</div>"
+    )
+
+
+def section_header(kicker: str, title: str, aside_html: str = "") -> None:
+    st.html(
+        f'<div class="ace-sec"><div><div class="ace-sec-kicker">{_esc(kicker)}</div>'
+        f'<div class="ace-sec-title">{_esc(title)}</div></div>'
+        f'<div class="ace-sec-aside">{aside_html}</div></div>'
+    )
+
+
+def _chip(text: str, color: str | None = None) -> str:
+    style = f' style="--c:{color}"' if color else ""
+    return f'<span class="ace-chip-sm"{style}>{_esc(text)}</span>'
+
+
+# --------------------------------------------------------------------------
+# Header, navigation, sidebar
+# --------------------------------------------------------------------------
+
+_BRAND_HTML = (
+    '<div class="ace-brand"><div class="ace-brand-mark"><span class="ms">sensors</span></div>'
+    '<div style="min-width:0"><div class="ace-brand-title">ACE Analytics <span>Control Center</span></div>'
+    '<div class="ace-brand-sub">Air · Capacity · Efficiency — Facility Intelligence</div></div></div>'
+)
+
+
+def render_header(risk_status: str, active_alert_count: int, tick: int, now: datetime, logo_b64: str | None) -> tuple:
+    """Sticky header (brand, global status, logo) + nav row. Returns (view, theme)."""
+    color = RISK_STATUS_COLOR[risk_status]
+    with st.container(key="ace_header"):
+        brand_col, status_col, logo_col = st.columns([1.45, 1.75, 0.5], vertical_alignment="center")
+        # Brand and logo strings don't change between reruns, so React leaves
+        # those DOM nodes alone — only the status strip re-renders each tick.
+        with brand_col:
+            st.html(_BRAND_HTML)
+        with status_col:
+            st.html(
+                '<div class="ace-hstrip">'
+                f'<div class="ace-status" style="--c:{color}"><span class="ace-dot"></span>'
+                f'<div><span class="ace-status-label">System Status</span>'
+                f'<div class="ace-status-value">{risk_status.upper()}</div></div></div>'
+                f'<div class="ace-hstat"><span>Active Alerts</span><b>{active_alert_count}</b></div>'
+                f'<div class="ace-hstat opt"><span>Zones Online</span><b>{len(ZONES)}/{len(ZONES)}</b></div>'
+                f'<div class="ace-hstat opt"><span>Tick</span><b>#{tick:05d}</b></div>'
+                f'<div class="ace-hstat"><span>Last Sync</span><b>{now:%H:%M:%S}</b></div>'
+                "</div>"
+            )
+        with logo_col:
+            if logo_b64:
+                st.html(f'<div class="ace-logo"><img src="data:image/png;base64,{logo_b64}" alt="Medad Technology"/></div>')
+        with st.container(key="ace_navrow", horizontal=True, horizontal_alignment="distribute", vertical_alignment="bottom"):
+            view = st.radio(
+                "View",
+                list(NAV_LABELS),
+                key="nav",
+                horizontal=True,
+                label_visibility="collapsed",
+                format_func=NAV_LABELS.get,
+            )
+            # No format_func here on purpose: query-param binding serializes the
+            # *formatted* label, so plain "dark"/"light" options keep ?theme=light
+            # working. Icons and casing come from CSS (.st-key-theme).
+            theme = st.segmented_control(
+                "Theme",
+                list(THEME_PALETTES),
+                key="theme",
+                default="dark",
+                required=True,
+                label_visibility="collapsed",
+                bind="query-params",
+            )
+    return view, theme
+
+
+LIVE_DUST_DESC = (
+    "Reads real-time dust, PM10, wind gusts and visibility for a location from Open-Meteo and "
+    "sets Wind / Dust Storm Risk automatically: Medium from 100 µg/m³ of dust, Severe from 300. "
+    "Refreshes every 10 minutes and falls back to the manual slider if the feed is unreachable."
+)
+
+
+@st.cache_data(ttl=600, show_spinner=False, max_entries=32)
+def _cached_dust(lat: float, lon: float) -> "live_feed.DustConditions":
+    # Raises on failure, and Streamlit never caches an exception.
+    return live_feed.fetch_conditions(lat, lon)
+
+
+def get_live_dust(lat: float, lon: float) -> tuple["live_feed.DustConditions | None", str | None]:
+    """(conditions, None) on success, (None, message) when the feed is unavailable. Never raises."""
+    if not live_feed.valid_coords(lat, lon):
+        return None, "invalid coordinates"
+    lat, lon = round(float(lat), 4), round(float(lon), 4)
+    blocked = live_feed.recent_failure(lat, lon)
+    if blocked:
+        return None, blocked
+    try:
+        return _cached_dust(lat, lon), None
+    except Exception as exc:  # any failure degrades to the manual slider
+        message = str(exc) if isinstance(exc, live_feed.LiveFeedError) else f"feed error ({type(exc).__name__})"
+        live_feed.note_failure(lat, lon, message)
+        return None, message
+
+
+def live_dust_panel_html(place: str, coords: tuple | None, cond: "live_feed.DustConditions | None", error: str | None) -> str:
+    """Readout under the live toggle: the readings behind the rating, or why the feed is down."""
+    if cond is None:
+        where = f"{_esc(place)}: " if place else ""
+        return (
+            '<div class="ace-live warn"><div class="h"><span class="st"><i></i>FEED UNAVAILABLE</span></div>'
+            f'<div class="why">{where}{_esc(error or "no data")} — using the manual slider below.</div></div>'
+        )
+
+    def fmt(value, unit, scale=1.0, digits=0):
+        return "—" if value is None else f"{value * scale:.{digits}f} {unit}"
+
+    age_min = max(0, int((datetime.now().timestamp() - cond.fetched_at) // 60))
+    obs = cond.observed.replace("T", " ")[-5:] if cond.observed else "—"
+    rows = [("Site", place)]
+    if coords:
+        rows.append(("Coordinates", f"{coords[0]:.4f}, {coords[1]:.4f}"))
+    rows += [
+        ("Dust", fmt(cond.dust, "µg/m³")), ("PM10", fmt(cond.pm10, "µg/m³")),
+        ("Wind / gusts", f"{'—' if cond.wind_kmh is None else format(cond.wind_kmh, '.0f')} / {fmt(cond.gust_kmh, 'km/h')}"),
+        ("Visibility", fmt(cond.visibility_m, "km", 0.001, 1)),
+    ]
+    return (
+        f'<div class="ace-live"><div class="h"><span class="st"><i></i>LIVE</span>'
+        f"<span>OBS {_esc(obs)} · {age_min}m ago</span></div>"
+        + "".join(f'<div class="row"><span>{k}</span><b>{_esc(v)}</b></div>' for k, v in rows)
+        + f'<div class="why">{_esc(cond.level.upper())} — {_esc(cond.reason)}</div></div>'
+    )
+
+
+def render_sidebar(logo_b64: str | None) -> dict:
+    """Layer 1/2 mock inputs grouped into collapsible instrument panels."""
+    with st.sidebar:
+        st.html('<div class="ace-sb-brand"><div class="ace-sb-sub">Simulation Console · PoC</div></div>')
+
+        with st.expander("Layer 1 · Sensing", expanded=True, icon=":material/sensors:"):
+            st.caption("Milesight AM319 / VS133 ToF — mock live telemetry")
+            co2 = st.slider(":material/co2: CO₂ (ppm)", 400, 2000, 650, step=10)
+            tvoc = st.slider(":material/airwave: TVOC (µg/m³)", 0, 1000, 150, step=10)
+            pm25 = st.slider(":material/grain: PM2.5 (µg/m³)", 0, 150, 20, step=1)
+            occupancy = st.slider(":material/groups: Occupancy (persons)", 0, 150, 25, step=1)
+
+        with st.expander("Layer 2 · External Signals", expanded=True, icon=":material/satellite_alt:"):
+            st.caption("Regional risk feeds ingested alongside sensor data")
+            live_on = st.toggle(":material/sensors: Live dust & wind feed", key="live_dust_on")  # on by default (see state guard)
+            st.caption(LIVE_DUST_DESC)
+            live, live_err = None, None
+            if live_on:
+                place = st.selectbox("Location", [*live_feed.LOCATIONS, live_feed.CUSTOM], key="live_loc")
+                coords = None
+                if place == live_feed.CUSTOM:
+                    site = st.text_input("Site / company name", key="live_name", max_chars=60, placeholder="e.g. Medad Tech HQ")
+                    raw = st.text_input(
+                        "Coordinates", key="live_coords", max_chars=120, placeholder="25.2048, 55.2708",
+                        help="Paste latitude, longitude — e.g. from Google Maps (right-click the map and click the numbers to copy).",
+                    )
+                    place = site.strip() or "Custom site"
+                    try:
+                        coords = live_feed.parse_coordinates(raw)
+                    except live_feed.LiveFeedError as exc:
+                        live_err = str(exc)
+                else:
+                    coords = live_feed.LOCATIONS[place]
+                if coords is not None:
+                    live, live_err = get_live_dust(*coords)
+                st.html(live_dust_panel_html(place, coords, live, live_err))
+            dust_label = ":material/storm: Wind / Dust Storm Risk"
+            dust_options = ["Low", "Medium", "Severe"]
+            if live is not None:
+                # Keyed by level so a changed reading always renders a fresh, read-only slider.
+                dust_risk = st.select_slider(
+                    dust_label, options=dust_options, value=live.level, disabled=True, key=f"dust_risk_live_{live.level}"
+                )
+            else:
+                dust_risk = st.select_slider(dust_label, options=dust_options, key="dust_risk_manual")
+            flu_intensity = st.slider(":material/coronavirus: Regional Flu Intensity", 1, 10, 3)
+            sickness_index = st.slider(":material/sick: Sickness / Outbreak Index", 1, 10, 3)
+
+        st.html(
+            '<div class="ace-sb-links"><div class="h">INTEGRATION LINKS · SIMULATED</div>'
+            + "".join(
+                f'<div class="row"><span>{name}</span><span class="ok"><i></i>ONLINE</span></div>'
+                for name in ("BACnet/IP", "Niagara 4", "ThingsBoard", "Facilio CMMS")
+            )
+            + "</div>"
+        )
+
+    return {
+        "co2": co2,
+        "tvoc": tvoc,
+        "pm25": pm25,
+        "occupancy": occupancy,
+        "dust_risk": dust_risk,
+        "dust_live": live is not None,
+        "flu_intensity": flu_intensity,
+        "sickness_index": sickness_index,
+    }
+
+
+# --------------------------------------------------------------------------
+# Building Overview components
+# --------------------------------------------------------------------------
+
+
+def _alert_banner_specs(alert_states: dict, r: dict) -> list:
+    """Banner content for every active warning/critical alert, critical first."""
+    band = sbs_risk_band(r["sbs_risk_score"])
+    specs = []
+    if alert_states["pandemic_protocol"]:
+        specs.append({
+            "sev": "critical", "icon": "coronavirus", "kicker": "Critical · Building-wide protocol",
+            "title": "Pandemic Mitigation Protocol Active",
+            "text": "CO₂ target override to 700 ppm, continuous fresh-air purge cycles engaged building-wide.",
+            "meta": f"FLU {r['flu_intensity']:.0f}/10 · SICKNESS {r['sickness_index']:.0f}/10",
+        })
+    if alert_states["sbs_risk"]:
+        drivers = sbs_top_contributors(r["co2"], r["tvoc"], r["pm25"], r["occupancy"], r["dust_risk"], r["flu_intensity"], r["sickness_index"])
+        specs.append({
+            "sev": "critical" if band == "Severe" else "elevated", "icon": "sick",
+            "kicker": f"{'Critical' if band == 'Severe' else 'Warning'} · Occupant health",
+            "title": f"Sick Building Syndrome Risk: {band}",
+            "text": f"Composite SBS score {_floor_text(r['sbs_risk_score'])}/100 — primary drivers: {', '.join(drivers)}.",
+            "meta": f"SBS {_floor_text(r['sbs_risk_score'])}/100",
+        })
+    if alert_states["hvac_flush"]:
+        specs.append({
+            "sev": "elevated", "icon": "mode_fan", "kicker": "Warning · HVAC automation",
+            "title": "HVAC Flush — Fresh-Air Intake Boost Engaged",
+            "text": "AHU-3 fresh-air damper commanded to 80% to restore cognitive air quality.",
+            "meta": f"CO₂ {r['co2']:.0f} PPM · BPI {_floor_text(r['bpi'])}%",
+        })
+    if alert_states["hepa_filter"]:
+        specs.append({
+            "sev": "elevated", "icon": "filter_alt", "kicker": "Warning · Filtration",
+            "title": "Pre-Emptive HEPA Filter Replacement Required",
+            "text": "Particulate load on AHU-3 filters is trending above safe limits — replacement requested.",
+            "meta": f"PM2.5 {r['pm25']:.0f} µG/M³ · DUST {r['dust_risk'].upper()}",
+        })
+    specs.sort(key=lambda s: s["sev"] != "critical")
+    return specs
+
+
+def render_alert_banners(alert_states: dict, readings: dict) -> None:
+    specs = _alert_banner_specs(alert_states, readings)
+    if not specs:
+        return
+    st.html(
+        '<div class="ace-banners">'
+        + "".join(
+            f'<div class="ace-banner" style="--c:{SEVERITY_COLOR[s["sev"]]}">'
+            f'<div class="ace-banner-icon">{_icon(s["icon"])}</div>'
+            f'<div><div class="ace-banner-kicker">{_esc(s["kicker"])}</div>'
+            f'<div class="ace-banner-title">{_esc(s["title"])}</div>'
+            f'<div class="ace-banner-text">{_esc(s["text"])}</div></div>'
+            f'<div class="ace-banner-meta">{_esc(s["meta"])}</div></div>'
+            for s in specs
+        )
+        + "</div>"
+    )
+
+
+def render_kpi_metrics(history: pd.DataFrame, readings: dict, health_rating: float, risk_status: str,
+                       alert_states: dict, zones_in_alarm: int, events_logged: int) -> None:
+    """Bento grid: tall overall-risk hero tile + 4 metric tiles with sparklines."""
+    cur, prev = history.iloc[-1], history.iloc[-2]
+    recent = history.tail(20)
+    bpi, sbs = readings["bpi"], readings["sbs_risk_score"]
+    band = sbs_risk_band(sbs)
+
+    active_keys = [k for k, on in alert_states.items() if on]
+    active_keys.sort(key=lambda k: ("critical", "elevated", "info").index(ALERT_META[k]["severity"]))
+    if active_keys:
+        chips = "".join(
+            f'<div class="ace-chip" style="--c:{SEVERITY_COLOR[ALERT_META[k]["severity"]]}">'
+            f'{_icon("bolt")}{_esc(ALERT_META[k]["label"])}'
+            f'<span class="sev">{SEVERITY_TAG[ALERT_META[k]["severity"]]}</span></div>'
+            for k in active_keys
+        )
+    else:
+        chips = f'<div class="ace-chip ok">{_icon("verified")}All systems nominal — no active automations</div>'
+    drivers = sbs_top_contributors(readings["co2"], readings["tvoc"], readings["pm25"], readings["occupancy"],
+                                   readings["dust_risk"], readings["flu_intensity"], readings["sickness_index"])
+    n_active = len(active_keys)
+    hero = (
+        f'<div class="ace-tile ace-hero" style="--accent:{RISK_STATUS_COLOR[risk_status]}">'
+        f'<div class="ace-tile-head">{_icon("shield")}<span class="ace-tile-label">Overall Risk Status</span>'
+        '<span class="ace-tile-tag">LAYER 1</span></div>'
+        '<div class="ace-hero-status"><div class="ace-hero-ring"><div class="ace-hero-core"></div></div>'
+        f'<div><div class="ace-hero-word">{risk_status}</div>'
+        f'<div class="ace-hero-caption">{n_active} active automation{"s" if n_active != 1 else ""} · '
+        f'{len(ALERT_META) - n_active} on standby</div></div></div>'
+        f'<div class="ace-chips">{chips}</div>'
+        '<div class="ace-hero-stats">'
+        f'<div style="--c:{T["rose"] if zones_in_alarm else T["emerald"]}"><span>Zones in alarm</span><b>{zones_in_alarm}<i>/{len(ZONES)}</i></b></div>'
+        f'<div style="--c:{T["cyan"]}"><span>Events logged</span><b>{events_logged}</b></div>'
+        f'<div style="--c:{T["amber"] if readings["dust_risk"] != "Low" else T["emerald"]}"><span>Dust risk</span><b>{_esc(readings["dust_risk"])}</b></div>'
+        "</div>"
+        f'<div class="ace-hero-foot">PRIMARY SBS DRIVERS · <b>{_esc(" · ".join(drivers))}</b></div>'
+        "</div>"
+    )
+
+    occ_color = T["amber"] if readings["occupancy"] > 50 else T["cyan"]
+    focus = st.session_state.get("metric_focus_overview")
+    tiles = [
+        ("bpi", "Brain Power Index", kpi_tile_html(
+            label="Brain Power Index", icon="psychology", value=_floor_text(bpi), unit="%", accent=_bpi_color(bpi),
+            spark_values=recent["bpi"], spark_uid="sp-bpi", tag="BPI", chart="bpi", active_chart=focus,
+            delta_html=_delta_html(cur["bpi"], prev["bpi"], " pts", better="up", decimals=1),
+        )),
+        ("health", "Building Health Rating", kpi_tile_html(
+            label="Building Health Rating", icon="health_and_safety", value=_floor_text(health_rating), unit="/100",
+            accent=_health_color(health_rating), spark_values=recent["health_rating"], spark_uid="sp-health", tag="BHR",
+            chart="health", active_chart=focus,
+            delta_html=_delta_html(cur["health_rating"], prev["health_rating"], better="up", decimals=1),
+        )),
+        ("sbs", "SBS Risk Score", kpi_tile_html(
+            label="SBS Risk Score", icon="coronavirus", value=_floor_text(sbs), unit="/100", accent=ZONE_STATUS_COLOR[band],
+            spark_values=recent["sbs_risk_score"], spark_uid="sp-sbs", tag=band.upper(), tag_is_band=True,
+            chart="sbs", active_chart=focus,
+            delta_html=_delta_html(cur["sbs_risk_score"], prev["sbs_risk_score"], better="down", decimals=1),
+        )),
+        ("occupancy", "Active Occupancy", kpi_tile_html(
+            label="Active Occupancy", icon="groups", value=f"{readings['occupancy']:.0f}", unit="persons",
+            accent=occ_color, spark_values=recent["occupancy"], spark_uid="sp-occ", tag="VS133 TOF",
+            chart="occupancy", active_chart=focus,
+            delta_html=_delta_html(cur["occupancy"], prev["occupancy"]),
+        )),
+    ]
+    with st.container(key="bento_ov"):
+        st.html(hero)
+        for metric, label, tile in tiles:
+            clickable(f"tile_ov_{metric}", tile, on_click=_toggle_metric, args=("overview", metric), label=f"Chart {label}")
+
+
+# ---- Plotly trend charts ----
+
+_PLOT_FONT = "JetBrains Mono, Roboto Mono, monospace"
+_PLOTLY_CONFIG = {"displayModeBar": False, "responsive": True}
+TREND_WINDOW = 90
+
+
+def _base_layout(height: int = 230) -> dict:
+    axis_common = dict(
+        zeroline=False, ticks="", tickfont=dict(size=9, color=T["text_faint"]), title=None, fixedrange=True, automargin=True
+    )
+    return dict(
+        height=height,
+        margin=dict(l=6, r=6, t=8, b=6),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family=_PLOT_FONT, size=10, color=T["text_faint"]),
+        showlegend=False,
+        hovermode="x unified",
+        hoverlabel=dict(bgcolor=T["tip_bg"], bordercolor=T["border_hi"], font=dict(family=_PLOT_FONT, size=11, color=T["text"])),
+        xaxis=dict(
+            **axis_common, showgrid=False, showline=True, linecolor=T["border"], nticks=6,
+            showspikes=True, spikemode="across", spikethickness=1, spikedash="dot", spikecolor=T["border_hi"],
+        ),
+        yaxis=dict(**axis_common, showgrid=True, gridcolor=T["plot_grid"], gridwidth=1, nticks=5),
+        uirevision="ace",
+    )
+
+
+def _secondary_axis(range_: list) -> dict:
+    return dict(
+        overlaying="y", side="right", range=range_, showgrid=False, zeroline=False, ticks="", title=None,
+        tickfont=dict(size=9, color=T["text_faint"]), fixedrange=True, nticks=5, automargin=True,
+    )
+
+
+def _area_trace(x, y, color: str, name: str, unit: str, *, yaxis: str = "y", lo: float = 0.0, hi: float | None = None, alpha: float = 0.36, fmt: str = ".0f") -> go.Scatter:
+    """Spline line with a vertical gradient fill fading out toward the x-axis."""
+    stop = hi if hi is not None else float(np.nanmax(y))
+    if not np.isfinite(stop) or stop <= lo:
+        stop = lo + 1.0  # flat-at-floor series (e.g. TVOC held at 0): keep the gradient well-defined
+    return go.Scatter(
+        x=x, y=y, name=name, yaxis=yaxis, mode="lines",
+        line=dict(color=color, width=2, shape="spline", smoothing=0.9),
+        fill="tozeroy",
+        fillgradient=dict(
+            type="vertical",
+            colorscale=[[0.0, _rgba(color, 0.0)], [1.0, _rgba(color, alpha)]],
+            start=lo,
+            stop=stop,
+        ),
+        hovertemplate=f"{name} <b>%{{y:{fmt}}}</b> {unit}<extra></extra>",
+    )
+
+
+def _threshold(fig: go.Figure, y: float, yref: str, color: str, text: str, right: bool = False) -> None:
+    fig.add_shape(type="line", xref="paper", x0=0, x1=1, yref=yref, y0=y, y1=y, line=dict(color=_rgba(color, 0.55), width=1, dash="dot"))
+    fig.add_annotation(
+        xref="paper", x=1 if right else 0, xanchor="right" if right else "left", yref=yref, y=y, yanchor="bottom",
+        text=text, showarrow=False, font=dict(size=8, color=_rgba(color, 0.9), family=_PLOT_FONT),
+    )
+
+
+def _x_range(x: pd.Series) -> list:
+    lo, hi = int(x.min()), int(x.max())
+    return [lo, hi if hi > lo else lo + 1]
+
+
+def build_co2_bpi_figure(hist: pd.DataFrame) -> go.Figure:
+    x = hist["tick"]
+    co2_hi = max(1100.0, float(hist["co2"].max()) * 1.08)
+    fig = go.Figure([
+        _area_trace(x, hist["bpi"], T["emerald"], "BPI", "%", yaxis="y2", lo=0, hi=100, alpha=0.07, fmt=".1f"),
+        _area_trace(x, hist["co2"], T["cyan"], "CO₂", "ppm", lo=400, alpha=0.40),
+    ])
+    layout = _base_layout()
+    layout["yaxis"]["range"] = [400, co2_hi]
+    layout["yaxis2"] = _secondary_axis([0, 105])
+    layout["xaxis"]["range"] = _x_range(x)
+    fig.update_layout(**layout)
+    _threshold(fig, 900, "y", T["amber"], "HVAC FLUSH · 900 PPM")
+    return fig
+
+
+def build_tvoc_pm25_figure(hist: pd.DataFrame) -> go.Figure:
+    x = hist["tick"]
+    tvoc_hi = max(450.0, float(hist["tvoc"].max()) * 1.15)
+    pm_hi = max(60.0, float(hist["pm25"].max()) * 1.15)
+    fig = go.Figure([
+        _area_trace(x, hist["pm25"], T["violet"], "PM2.5", "µg/m³", yaxis="y2", lo=0, alpha=0.14),
+        _area_trace(x, hist["tvoc"], T["blue"], "TVOC", "µg/m³", lo=0, alpha=0.40),
+    ])
+    layout = _base_layout()
+    layout["yaxis"]["range"] = [0, tvoc_hi]
+    layout["yaxis2"] = _secondary_axis([0, pm_hi])
+    layout["xaxis"]["range"] = _x_range(x)
+    fig.update_layout(**layout)
+    _threshold(fig, 300, "y", T["blue"], "TVOC 300")
+    _threshold(fig, 35, "y2", T["violet"], "PM2.5 35", right=True)
+    return fig
+
+
+def build_sbs_figure(hist: pd.DataFrame) -> go.Figure:
+    x = hist["tick"]
+    current_band = sbs_risk_band(float(hist["sbs_risk_score"].iloc[-1]))
+    color = ZONE_STATUS_COLOR[current_band]
+    fig = go.Figure([_area_trace(x, hist["sbs_risk_score"], color, "SBS", "/100", lo=0, hi=100, alpha=0.38, fmt=".1f")])
+    for lo, hi, band in ((0, 40, "Low"), (40, 65, "Moderate"), (65, 85, "High"), (85, 100, "Severe")):
+        fig.add_shape(type="rect", xref="paper", x0=0, x1=1, yref="y", y0=lo, y1=hi,
+                      fillcolor=_rgba(ZONE_STATUS_COLOR[band], 0.05), line_width=0, layer="below")
+    layout = _base_layout()
+    layout["yaxis"]["range"] = [0, 100]
+    layout["yaxis"]["showgrid"] = False
+    layout["xaxis"]["range"] = _x_range(x)
+    fig.update_layout(**layout)
+    for y, band in ((40, "Moderate"), (65, "High"), (85, "Severe")):
+        _threshold(fig, y, "y", ZONE_STATUS_COLOR[band], f"{band.upper()} {y}", right=True)
+    return fig
+
+
+def render_chart_card(key: str, title: str, legend: list, fig: go.Figure) -> None:
+    legend_html = "".join(
+        f'<span class="ace-legend-item" style="--c:{color}"><i></i>{_esc(name)} <b>{_esc(value)}</b></span>'
+        for name, value, color in legend
+    )
+    with st.container(key=f"card_{key}"):
+        st.html(f'<div class="ace-card-title">{_esc(title)}</div><div class="ace-legend">{legend_html}</div>')
+        st.plotly_chart(fig, key=f"chart_{key}", theme=None, config=_PLOTLY_CONFIG)
+
+
+def render_trend_charts(history: pd.DataFrame) -> None:
+    hist = history.tail(TREND_WINDOW)
+    last = hist.iloc[-1]
+    sbs_color = ZONE_STATUS_COLOR[sbs_risk_band(float(last["sbs_risk_score"]))]
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        render_chart_card(
+            "co2", "CO₂ & Brain Power Index",
+            [("CO₂", f"{last['co2']:.0f} ppm", T["cyan"]), ("BPI", f"{_floor_text(last['bpi'])}%", T["emerald"])],
+            build_co2_bpi_figure(hist),
+        )
+    with c2:
+        render_chart_card(
+            "voc", "TVOC & Particulate Matter",
+            [("TVOC", f"{last['tvoc']:.0f} µg/m³", T["blue"]), ("PM2.5", f"{last['pm25']:.0f} µg/m³", T["violet"])],
+            build_tvoc_pm25_figure(hist),
+        )
+    with c3:
+        render_chart_card(
+            "sbs", "Sick Building Syndrome Risk",
+            [("SBS", f"{_floor_text(last['sbs_risk_score'])}/100", sbs_color)],
+            build_sbs_figure(hist),
+        )
+
+
+# ---- Click targets & metric detail charts ----
+
+OVERVIEW_METRICS = ("bpi", "health", "sbs", "occupancy")
+ZONE_METRICS = ("co2", "tvoc", "pm25", "occupancy", "bpi", "sbs")
+# Chart spec per metric: y-axis label parts, floor/ceiling of the nominal range, colour token, number format and
+# reference lines (value, label, colour token). "score" metrics are drawn on a fixed 0-100 axis.
+METRIC_SPECS = {
+    "co2": dict(label="CO₂", unit="ppm", color="cyan", lo=400, hi=1100, fmt=".0f", score=False,
+                marks=[(900, "HVAC FLUSH · 900", "amber"), (1200, "CRITICAL · 1200", "rose")]),
+    "tvoc": dict(label="TVOC", unit="µg/m³", color="blue", lo=0, hi=450, fmt=".0f", score=False,
+                 marks=[(300, "ALERT · 300", "amber"), (600, "CRITICAL · 600", "rose")]),
+    "pm25": dict(label="PM2.5", unit="µg/m³", color="violet", lo=0, hi=60, fmt=".0f", score=False,
+                 marks=[(35, "ALERT · 35", "amber"), (75, "CRITICAL · 75", "rose")]),
+    "occupancy": dict(label="Occupancy", unit="persons", color="cyan", lo=0, hi=10, fmt=".0f", score=False, marks=[]),
+    "bpi": dict(label="Brain Power Index", unit="%", color="emerald", lo=0, hi=100, fmt=".1f", score=True,
+                marks=[(85, "OPTIMAL · 85", "emerald"), (70, "CRITICAL · 70", "rose")]),
+    "health": dict(label="Building Health Rating", unit="/100", color="emerald", lo=0, hi=100, fmt=".1f", score=True,
+                   marks=[(70, "HEALTHY · 70", "emerald"), (45, "AT RISK · 45", "amber")]),
+    "sbs": dict(label="SBS Risk Score", unit="/100", color="emerald", lo=0, hi=100, fmt=".1f", score=True, marks=[]),
+}
+
+
+def clickable(key: str, body_html: str, *, on_click, args: tuple = (), label: str) -> None:
+    """HTML body with an invisible native button stretched over it (see "Click targets" CSS).
+
+    The button is a real, keyboard-focusable Streamlit widget, so a click is an ordinary
+    callback — the visuals stay custom HTML.
+    """
+    with st.container(key=f"clk_{key}"):
+        st.html(body_html)
+        st.button(label, key=f"clkbtn_{key}", on_click=on_click, args=args)
+
+
+def _toggle_metric(scope: str, metric: str) -> None:
+    """on_click: open this metric's chart, or close it if it is already the open one."""
+    allowed = OVERVIEW_METRICS if scope == "overview" else ZONE_METRICS
+    if metric not in allowed:
+        return
+    key = f"metric_focus_{scope}"
+    st.session_state[key] = None if st.session_state.get(key) == metric else metric
+
+
+def _close_metric(scope: str) -> None:
+    st.session_state[f"metric_focus_{scope}"] = None
+
+
+def _select_zone(zone_name: str) -> None:
+    """on_click for a blueprint room. Runs before the next script pass, so the selector
+    and every zone panel already see the new choice."""
+    if zone_name in _ZONE_NAMES:
+        st.session_state["selected_zone_name"] = zone_name
+
+
+def _metric_color(metric: str, values: np.ndarray, zone_threshold: int | None) -> str:
+    spec = METRIC_SPECS[metric]
+    last = values[np.isfinite(values)][-1] if np.isfinite(values).any() else 0.0
+    if metric == "sbs":
+        return ZONE_STATUS_COLOR[sbs_risk_band(float(last))]
+    if metric == "bpi":
+        return _bpi_color(float(last))
+    if metric == "health":
+        return _health_color(float(last))
+    return T[spec["color"]]
+
+
+def _align_times(times: list, n: int) -> list:
+    """Exactly n labels: pad the front with "—" when the time log is shorter than the data."""
+    times = [str(t) for t in times][-n:]
+    return ["—"] * (n - len(times)) + times
+
+
+def build_metric_figure(metric: str, times: list, values, *, zone_threshold: int | None = None, scope: str = "overview") -> go.Figure:
+    """One metric over time: clock time on x, the metric's unit on y, both axes titled."""
+    spec = METRIC_SPECS[metric]
+    y = np.array([float(v) if v is not None and np.isfinite(v) else np.nan for v in values], dtype=float)
+    n = len(y)
+    times = _align_times(times, n)
+    color = _metric_color(metric, y, zone_threshold)
+    finite = y[np.isfinite(y)]
+    lo = float(spec["lo"])
+    top = float(spec["hi"]) if spec["score"] else max(float(spec["hi"]), (float(finite.max()) * 1.12) if finite.size else 0.0)
+    if metric == "occupancy" and zone_threshold:
+        top = max(top, zone_threshold * 1.15)
+    x = list(range(n))
+
+    trace = _area_trace(x, y, color, spec["label"], spec["unit"], lo=lo, hi=top, alpha=0.40, fmt=spec["fmt"])
+    trace.customdata = times
+    trace.hovertemplate = f"%{{customdata}}<br><b>%{{y:{spec['fmt']}}}</b> {spec['unit']}<extra></extra>"
+    trace.connectgaps = False
+    fig = go.Figure([trace])
+
+    label_font = dict(size=10, color=T["text_dim"], family=_PLOT_FONT)
+    layout = _base_layout(height=300)
+    layout["hovermode"] = "x"
+    layout["uirevision"] = f"{scope}-{metric}"
+    layout["yaxis"].update(range=[lo, top], title=dict(text=f"{spec['label']} ({spec['unit']})", font=label_font, standoff=8))
+    if metric == "sbs":
+        layout["yaxis"]["showgrid"] = False
+    # Label the points where the clock time changes (at most 6, spread across the window), so every
+    # label is distinct even while the first points were all recorded within the same second.
+    change = [i for i, t in enumerate(times) if t != "—" and (i == 0 or t != times[i - 1])]
+    if len(change) > 6:
+        change = [change[int(round(v))] for v in np.linspace(0, len(change) - 1, 6)]
+    idx = sorted(set(change))
+    ticktext = [times[i] for i in idx]
+    layout["xaxis"].update(
+        range=[0, max(n - 1, 1)], tickmode="array", tickvals=idx, ticktext=ticktext,
+        title=dict(text="Time (HH:MM:SS) · one point per refresh", font=label_font, standoff=8),
+    )
+    fig.update_layout(**layout)
+
+    if metric == "sbs":
+        for b_lo, b_hi, band in ((0, 40, "Low"), (40, 65, "Moderate"), (65, 85, "High"), (85, 100, "Severe")):
+            fig.add_shape(type="rect", xref="paper", x0=0, x1=1, yref="y", y0=b_lo, y1=b_hi,
+                          fillcolor=_rgba(ZONE_STATUS_COLOR[band], 0.05), line_width=0, layer="below")
+        for yv, band in ((40, "Moderate"), (65, "High"), (85, "Severe")):
+            _threshold(fig, yv, "y", ZONE_STATUS_COLOR[band], f"{band.upper()} {yv}", right=True)
+    marks = list(spec["marks"])
+    if metric == "occupancy":
+        marks = [(zone_threshold, f"CLEANING DISPATCH · {zone_threshold}", "amber")] if zone_threshold else [(50, "HIGH · 50", "amber")]
+    for yv, text, token in marks:
+        if lo <= yv <= top:
+            _threshold(fig, yv, "y", T[token], text, right=(token == "rose" or yv < 60 and metric == "health"))
+    return fig
+
+
+def _score_text(value: float, score: bool, fmt: str) -> str:
+    return _floor_text(value) if score else format(value, fmt)
+
+
+def render_metric_panel(scope: str, metric: str | None, times: list, values, *, heading: str, zone_threshold: int | None = None) -> None:
+    """Chart panel for the clicked tile, rendered under the tile grid. No-op when nothing is open."""
+    allowed = OVERVIEW_METRICS if scope == "overview" else ZONE_METRICS
+    if metric not in allowed:
+        return
+    spec = METRIC_SPECS[metric]
+    y = np.array([float(v) if v is not None and np.isfinite(v) else np.nan for v in values], dtype=float)
+    finite = y[np.isfinite(y)]
+    fig = build_metric_figure(metric, times, y, zone_threshold=zone_threshold, scope=scope)
+    color = _metric_color(metric, y, zone_threshold)
+    if finite.size:
+        stats = (("Now", finite[-1]), ("Min", finite.min()), ("Avg", finite.mean()), ("Max", finite.max()))
+        stat_html = "".join(
+            f'<div class="ace-mstat"{f" style=\"--c:{color}\"" if name == "Now" else ""}><span>{name}</span>'
+            f'<b>{_esc(_score_text(v, spec["score"], spec["fmt"]))}<i>{_esc(spec["unit"])}</i></b></div>'
+            for name, v in stats
+        ) + f'<div class="ace-mstat"><span>Samples</span><b>{finite.size}</b></div>'
+    else:
+        stat_html = ""
+    with st.container(key=f"card_metric_{scope}"):
+        head_col, close_col = st.columns([6, 1], vertical_alignment="top")
+        with head_col:
+            st.html(
+                '<div class="ace-mhead"><div class="ace-card-kicker">Metric detail · click the tile again to close</div>'
+                f'<div class="ace-mtitle">{_esc(heading)} — {_esc(spec["label"])} over time</div>'
+                f'<div class="ace-mstats">{stat_html}</div></div>'
+            )
+        with close_col:
+            st.button("Close", key=f"close_metric_{scope}", icon=":material/close:", on_click=_close_metric, args=(scope,))
+        st.plotly_chart(fig, key=f"chart_metric_{scope}", theme=None, config=_PLOTLY_CONFIG)
+
+
+def overview_metric_series(history: pd.DataFrame) -> tuple:
+    """(times, {metric: values}) over the trend window of the building history."""
+    h = history.tail(TREND_WINDOW)
+    times = pd.to_datetime(h["timestamp"]).dt.strftime("%H:%M:%S").tolist()
+    return times, {
+        "bpi": h["bpi"].to_numpy(), "health": h["health_rating"].to_numpy(), "sbs": h["sbs_risk_score"].to_numpy(),
+        "occupancy": h["occupancy"].to_numpy(),
+    }
+
+
+# ---- Terminal log ----
+
+
+def _terminal_line_html(entry: dict, is_new: bool) -> str:
+    sev = entry["severity"]
+    proto, sep, body = entry["command"].partition(" >> ")
+    if not sep:
+        proto, body = "", entry["command"]
+    payload_cls = "pl-bacnet" if proto.startswith("BACnet") else "pl-facilio"
+    proto_html = f'<span class="proto">{_esc(proto)}</span><span class="arrow">▸</span>' if proto else ""
+    new_tag = '<span class="ace-new">NEW</span>' if is_new else ""
+    return (
+        f'<div class="ace-line sev-{sev}{" is-new" if is_new else ""}">'
+        f'<div class="ace-line-head"><span class="ace-t">[{entry["timestamp"]:%H:%M:%S}]</span>'
+        f'<span class="ace-sev {sev}">{SEVERITY_TAG[sev]}</span>'
+        f'<span class="ace-lbl">{_esc(entry["label"])}</span>{new_tag}</div>'
+        f'<div class="ace-payload {payload_cls}"><span class="tree">└─ </span>{proto_html}{_esc(body)}</div>'
+        "</div>"
+    )
+
+
+def render_terminal_log(indexed_entries: list, *, title: str, new_from: int, empty_hint: str,
+                        max_entries: int = 30, height: int = 360, prompt: str = "ace@niagara4") -> None:
+    """Newest-first terminal feed. `indexed_entries` is [(log_index, entry), ...];
+    entries with log_index >= `new_from` arrived this rerun and get the glow treatment."""
+    shown = list(reversed(indexed_entries[-max_entries:]))
+    if shown:
+        body = "".join(_terminal_line_html(entry, idx >= new_from) for idx, entry in shown)
+    else:
+        body = f'<div class="ace-cursor"><b>{_esc(prompt)}</b>:~$ {_esc(empty_hint)}</div>'
+    body += f'<div class="ace-cursor"><b>{_esc(prompt)}</b>:~$<span class="ace-caret"></span></div>'
+    st.html(
+        '<div class="ace-term"><div class="ace-term-bar">'
+        '<span class="ace-term-dots"><i></i><i></i><i></i></span>'
+        f'<span class="ace-term-title">{_esc(title)}</span>'
+        f'<span class="ace-term-right"><span>{len(shown)}/{len(indexed_entries)} EVENTS</span>'
+        '<span class="ace-term-live"><span class="ace-dot"></span>LIVE</span></span></div>'
+        f'<div class="ace-term-body" style="max-height:{height}px">{body}</div></div>'
+    )
+
+
+def render_rules_panel(alert_states: dict, action_log: list) -> None:
+    fired = {key: sum(1 for e in action_log if e["label"] == meta["label"]) for key, meta in ALERT_META.items()}
+    rows = []
+    for key, meta in ALERT_META.items():
+        active = alert_states[key]
+        color = SEVERITY_COLOR[meta["severity"]]
+        state = '<span class="ace-dot"></span>ACTIVE' if active else "STANDBY"
+        rows.append(
+            f'<div class="ace-rule{"" if active else " off"}" style="--c:{color}">'
+            f'<div class="ace-rule-name">{_esc(meta["label"])}</div>'
+            f'<div class="ace-rule-state">{state}</div>'
+            f'<div class="ace-rule-cond">{_esc(ALERT_RULE_TEXT[key])}</div>'
+            f'<div class="ace-rule-fired">FIRED ×{fired[key]}</div></div>'
+        )
+    with st.container(key="card_rules"):
+        st.html(
+            '<div class="ace-card-kicker">Edge-triggered</div><div class="ace-card-big">Automation Rules</div>'
+            f'<div class="ace-rules">{"".join(rows)}</div>'
+        )
+
+
+# --------------------------------------------------------------------------
+# Floor Plan & Zones components
+# --------------------------------------------------------------------------
+
+_BLUEPRINT_AREA = {
+    "office_1": "o1", "office_2": "o2", "office_3": "o3", "office_4": "o4", "office_5": "o5", "office_6": "o6",
+    "loft": "lf",
+    "meeting_room_1": "m1", "meeting_room_2": "m2", "meeting_room_3": "m3",
+    "meeting_room_4": "m4", "meeting_room_5": "m5", "meeting_room_6": "m6",
+}
+# Tooltip placement so hover cards never clip at the plan's top or right edge.
+_TIP_PLACEMENT = {
+    "office_1": "tip-down", "office_2": "tip-down tip-right", "office_4": "tip-right",
+    "office_6": "tip-right", "meeting_room_3": "tip-right", "meeting_room_6": "tip-right",
+}
+
+
+def compute_zone_metrics(zone_readings: dict, dust_risk: str, flu_intensity: float, sickness_index: float) -> dict:
+    """Per-zone SBS score, band and BPI using the same pure functions as the building view."""
+    metrics = {}
+    for zone in ZONES:
+        r = zone_readings[zone["id"]]
+        score = calc_sbs_risk_score(r["co2"], r["tvoc"], r["pm25"], r["occupancy"], dust_risk, flu_intensity, sickness_index)
+        metrics[zone["id"]] = {"score": score, "band": sbs_risk_band(score), "bpi": calc_bpi(r["co2"])}
+    return metrics
+
+
+def _room_html(zone: dict, reading: dict, m: dict, selected: bool) -> str:
+    zid, band = zone["id"], m["band"]
+    classes = ["ace-room", _TIP_PLACEMENT.get(zid, "")]
+    if band == "Severe":
+        classes.append("sev")
+    if selected:
+        classes.append("sel")
+
+    tip = (
+        '<div class="ace-tip">'
+        f'<div class="ace-tip-head"><span class="ace-tip-name">{_esc(zone["name"])}</span>'
+        f'<span class="ace-tip-band">{band.upper()} · {_floor_text(m["score"])}</span></div>'
+        f'<div class="ace-tip-row"><span>CO₂</span><b>{reading["co2"]:.0f} ppm</b></div>'
+        f'<div class="ace-tip-row"><span>TVOC</span><b>{reading["tvoc"]:.0f} µg/m³</b></div>'
+        f'<div class="ace-tip-row"><span>PM2.5</span><b>{reading["pm25"]:.0f} µg/m³</b></div>'
+        f'<div class="ace-tip-row"><span>Occupancy</span><b>{reading["occupancy"]:.0f} / {ZONE_TYPE_BOUNDS[zone["type"]]["occupancy"][1]}</b></div>'
+        f'<div class="ace-tip-row"><span>BPI</span><b>{_floor_text(m["bpi"])}%</b></div>'
+        "</div>"
+    )
+    meta = (
+        '<div class="ace-room-meta">'
+        f'<span>{_icon("co2")}{reading["co2"]:.0f}</span>'
+        f'<span>{_icon("person")}{reading["occupancy"]:.0f}</span>'
+        f'<span class="b">{band.upper()}</span></div>'
+    )
+    if zone["type"] == "loft":
+        cap_max = ZONE_TYPE_BOUNDS["loft"]["occupancy"][1]
+        cap_pct = min(max(reading["occupancy"], 0) / cap_max, 1.0) * 100
+        tables = '<div class="ace-table"></div>' * 8
+        body = (
+            f'<div class="ace-loft"><div class="ace-tables">{tables}</div><div class="ace-loft-stats">{meta}'
+            f'<div><div class="ace-cap-label"><span>CAPACITY</span><span>{reading["occupancy"]:.0f}/{cap_max}</span></div>'
+            f'<div class="ace-cap-bar"><i style="width:{cap_pct:.0f}%"></i></div></div></div></div>'
+        )
+        name = f'{_esc(zone["name"])} · 8 Tables'
+    else:
+        body, name = meta, _esc(zone["name"])
+
+    return (
+        f'<div class="{" ".join(c for c in classes if c)}" style="--c:{ZONE_STATUS_COLOR[band]}">'
+        f'<div><div class="ace-room-top"><span class="ace-room-id">{_zone_code(zone)}</span><span class="ace-room-led"></span></div>'
+        f'<div class="ace-room-name">{name}</div></div>{body}{tip}</div>'
+    )
+
+
+# Client-side controller for the floor-plan resizer. It runs in the browser, so dragging and zooming
+# never trigger a Streamlit rerun: it just sets two CSS variables (--bp-w, --bp-z) and remembers them
+# in localStorage. Static code only; it never receives user input.
+_BP_JS = r'''(function () {
+  var VERSION = 1;
+  if (window.__aceBp && window.__aceBp.v === VERSION) { window.__aceBp.sync(); return; }
+  if (window.__aceBp) window.__aceBp.destroy();
+
+  var KEY = 'ace.bp.v1', W0 = 71.5, WMIN = 40, WMAX = 100, ZMIN = 0.7, ZMAX = 1.3, ZSTEP = 0.1;
+  var root = document.documentElement;
+  var clamp = function (v, a, b) { return Math.min(b, Math.max(a, v)); };
+  var st = { w: W0, z: 1 };
+  try {
+    var saved = JSON.parse(localStorage.getItem(KEY) || '{}');
+    if (typeof saved.w === 'number' && isFinite(saved.w)) st.w = saved.w;
+    if (typeof saved.z === 'number' && isFinite(saved.z)) st.z = saved.z;
+  } catch (e) {}
+  st.w = clamp(st.w, WMIN, WMAX);
+  st.z = clamp(st.z, ZMIN, ZMAX);
+
+  var raf = 0, drag = null;
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} }
+  function paint() {
+    raf = 0;
+    root.style.setProperty('--bp-w', st.w.toFixed(2) + '%');
+    root.style.setProperty('--bp-z', st.z.toFixed(3));
+  }
+  function schedule() { if (!raf) raf = requestAnimationFrame(paint); }
+  function setText(el, t) { if (el.textContent !== t) el.textContent = t; }
+
+  // Re-sync the (server-rendered) controls with the stored size; cheap and idempotent.
+  function sync() {
+    var pct = Math.round(st.z * 100), now = Math.round(st.w);
+    document.querySelectorAll('.ace-bp-zoom').forEach(function (el) { if (+el.value !== pct) el.value = pct; });
+    document.querySelectorAll('.ace-bp-zoomlbl').forEach(function (el) { setText(el, pct + '%'); });
+    document.querySelectorAll('.ace-bp-handle').forEach(function (el) {
+      if (el.getAttribute('aria-valuenow') !== String(now)) el.setAttribute('aria-valuenow', String(now));
+    });
+  }
+  function change(patch, persist) {
+    if (patch.w !== undefined) st.w = clamp(patch.w, WMIN, WMAX);
+    if (patch.z !== undefined) st.z = clamp(Math.round(patch.z * 100) / 100, ZMIN, ZMAX);
+    schedule(); sync();
+    if (persist) save();
+  }
+  function endDrag() {
+    if (!drag) return;
+    drag = null;
+    document.body.classList.remove('ace-bp-dragging');
+    save(); sync();
+  }
+
+  var on = [];
+  function listen(type, fn, opts) { document.addEventListener(type, fn, opts); on.push([type, fn, opts]); }
+
+  listen('pointerdown', function (e) {
+    var h = e.target.closest && e.target.closest('.ace-bp-handle');
+    if (!h || (e.button !== undefined && e.button !== 0)) return;
+    var box = h.closest('.st-key-zone_layout');
+    if (!box) return;
+    drag = { box: box, id: e.pointerId };
+    try { h.setPointerCapture(e.pointerId); } catch (err) {}
+    document.body.classList.add('ace-bp-dragging');
+    e.preventDefault();
+  });
+  listen('pointermove', function (e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    var r = drag.box.getBoundingClientRect();
+    if (r.width > 0) change({ w: (e.clientX - r.left) / r.width * 100 }, false);
+  });
+  listen('pointerup', function (e) { if (drag && e.pointerId === drag.id) endDrag(); });
+  listen('pointercancel', function (e) { if (drag && e.pointerId === drag.id) endDrag(); });
+  listen('lostpointercapture', function (e) { if (drag && e.pointerId === drag.id) endDrag(); });
+  listen('keydown', function (e) {
+    var h = e.target.closest && e.target.closest('.ace-bp-handle');
+    if (!h) return;
+    var step = e.shiftKey ? 10 : 2, w = null;
+    if (e.key === 'ArrowLeft') w = st.w - step;
+    else if (e.key === 'ArrowRight') w = st.w + step;
+    else if (e.key === 'Home') w = WMIN;
+    else if (e.key === 'End') w = WMAX;
+    if (w === null) return;
+    e.preventDefault();
+    change({ w: w }, true);
+  });
+  listen('dblclick', function (e) {
+    if (e.target.closest && e.target.closest('.ace-bp-handle')) change({ w: W0 }, true);
+  });
+  listen('input', function (e) {
+    var el = e.target;
+    if (el.classList && el.classList.contains('ace-bp-zoom')) change({ z: (+el.value) / 100 }, false);
+  });
+  listen('change', function (e) {
+    if (e.target.classList && e.target.classList.contains('ace-bp-zoom')) save();
+  });
+  listen('click', function (e) {
+    var b = e.target.closest && e.target.closest('[data-bp-act]');
+    if (!b) return;
+    var act = b.getAttribute('data-bp-act');
+    if (act === 'zoom-in') change({ z: st.z + ZSTEP }, true);
+    else if (act === 'zoom-out') change({ z: st.z - ZSTEP }, true);
+    else if (act === 'reset') change({ w: W0, z: 1 }, true);
+  });
+
+  // The server re-renders the toolbar on every refresh; restore its state before the next paint.
+  var mo = new MutationObserver(sync);
+  mo.observe(document.body, { childList: true, subtree: true });
+
+  paint(); sync();
+  window.__aceBp = {
+    v: VERSION, sync: sync,
+    get: function () { return { w: st.w, z: st.z }; },
+    destroy: function () {
+      on.forEach(function (x) { document.removeEventListener(x[0], x[1], x[2]); });
+      mo.disconnect(); if (raf) cancelAnimationFrame(raf);
+      document.body.classList.remove('ace-bp-dragging');
+    }
+  };
+})();'''
+
+
+def _bp_bar_html(n_alarm: int) -> str:
+    return (
+        '<div class="ace-bp-bar"><span>Level 01 · <b>Blueprint View</b></span>'
+        '<div class="tools" role="group" aria-label="Floor plan size">'
+        f'<span>13 zones · {n_alarm} in alarm · live</span><i class="sep"></i>'
+        '<button type="button" data-bp-act="zoom-out" aria-label="Zoom out" title="Zoom out">−</button>'
+        '<input class="ace-bp-zoom" type="range" min="70" max="130" step="5" value="100" aria-label="Zoom">'
+        '<button type="button" data-bp-act="zoom-in" aria-label="Zoom in" title="Zoom in">+</button>'
+        '<span class="lbl ace-bp-zoomlbl">100%</span>'
+        '<button type="button" class="wide" data-bp-act="reset" title="Reset size">Reset</button></div></div>'
+        '<div class="ace-bp-handle" role="separator" aria-orientation="vertical" aria-label="Drag to resize the floor plan" '
+        'aria-valuemin="40" aria-valuemax="100" aria-valuenow="72" tabindex="0" title="Drag to resize · double-click to reset"><i></i></div>'
+        f"<script>{_BP_JS}</script>"
+    )
+
+
+def render_floor_plan(zone_readings: dict, zone_metrics: dict, selected_zone_id: str | None = None) -> None:
+    """13-zone architectural blueprint on a CSS grid. Each room is a click target that selects
+    the zone, with a hover tooltip of its live telemetry."""
+    hallway = f'<div class="ace-hall">{_icon("arrow_back")}<span>HALLWAY</span><span class="t">· CORRIDOR C-1</span>{_icon("arrow_forward")}</div>'
+    legend = "".join(f'<span style="--c:{ZONE_STATUS_COLOR[b]}"><i></i>{b}</span>' for b in ZONE_STATUS_COLOR)
+    n_alarm = sum(1 for m in zone_metrics.values() if m["band"] in ("High", "Severe"))
+    with st.container(key="bp"):
+        st.html(_bp_bar_html(n_alarm), unsafe_allow_javascript=True)
+        with st.container(key="bp_canvas"):
+            st.html(
+                '<div class="ace-bp-dim top"><i></i><span>42.0 M</span><i></i></div>'
+                '<div class="ace-bp-dim side"><i></i><span>28.5 M</span><i></i></div>'
+                f'<div class="ace-bp-compass">{_icon("navigation")}N</div>'
+            )
+            with st.container(key="bp_plan"):
+                for z in ZONES:
+                    clickable(
+                        f"room_{z['id']}",
+                        _room_html(z, zone_readings[z["id"]], zone_metrics[z["id"]], z["id"] == selected_zone_id),
+                        on_click=_select_zone, args=(z["name"],), label=f"Select {z['name']}",
+                    )
+                st.html(hallway)
+        st.html(f'<div class="ace-bp-legend">SBS band {legend}<span class="hint">Hover a zone for live telemetry · click to select it</span></div>')
+
+
+def build_zone_summary_html(zone_metrics: dict) -> str:
+    bands = list(ZONE_STATUS_COLOR)
+    counts = {b: sum(1 for m in zone_metrics.values() if m["band"] == b) for b in bands}
+    dist = "".join(f'<i style="flex:{n};--c:{ZONE_STATUS_COLOR[b]}"></i>' for b, n in counts.items() if n)
+    legend = "".join(f'<span style="--c:{ZONE_STATUS_COLOR[b]}"><i></i>{b}<b>{counts[b]}</b></span>' for b in bands)
+    names = {z["id"]: z["name"] for z in ZONES}
+    hottest = sorted(zone_metrics.items(), key=lambda kv: kv[1]["score"], reverse=True)[:4]
+    hot_rows = "".join(
+        f'<div class="ace-hot-row" style="--c:{ZONE_STATUS_COLOR[m["band"]]}"><span>{_esc(names[zid])}</span>'
+        f'<span class="s">{_floor_text(m["score"])}</span><div class="ace-hot-bar"><i style="width:{min(m["score"], 100):.0f}%"></i></div></div>'
+        for zid, m in hottest
+    )
+    return (
+        '<div class="ace-card-title" style="margin-top:6px">Floor SBS Distribution</div>'
+        f'<div class="ace-dist">{dist}</div><div class="ace-dist-legend">{legend}</div>'
+        f'<div class="ace-hot"><div class="ace-hot-title">Hotspots · highest SBS risk</div>{hot_rows}</div>'
+    )
+
+
+def render_zone_kpis(zone: dict, zone_hist: list, metrics: dict) -> None:
+    """Six bento tiles for the selected zone, each with its own sparkline + delta; click one to chart it."""
+    cur = zone_hist[-1]
+    prev = zone_hist[-2] if len(zone_hist) > 1 else cur
+    recent = zone_hist[-20:]
+    series = {k: [h[k] for h in recent] for k in cur}
+    threshold = ZONE_CLEANING_THRESHOLD[zone["type"]]
+    band = metrics["band"]
+    focus = st.session_state.get("metric_focus_zone")
+    tiles = [
+        ("co2", "CO₂", kpi_tile_html(label="CO₂", icon="co2", value=f"{cur['co2']:.0f}", unit="ppm",
+                      accent=_level_color(cur["co2"], 900, 1200), spark_values=series["co2"], spark_uid="zs-co2",
+                      chart="co2", active_chart=focus,
+                      delta_html=_delta_html(cur["co2"], prev["co2"], better="down"))),
+        ("tvoc", "TVOC", kpi_tile_html(label="TVOC", icon="airwave", value=f"{cur['tvoc']:.0f}", unit="µg/m³",
+                      accent=_level_color(cur["tvoc"], 300, 600), spark_values=series["tvoc"], spark_uid="zs-tvoc",
+                      chart="tvoc", active_chart=focus,
+                      delta_html=_delta_html(cur["tvoc"], prev["tvoc"], better="down"))),
+        ("pm25", "PM2.5", kpi_tile_html(label="PM2.5", icon="grain", value=f"{cur['pm25']:.0f}", unit="µg/m³",
+                      accent=_level_color(cur["pm25"], 35, 75), spark_values=series["pm25"], spark_uid="zs-pm25",
+                      chart="pm25", active_chart=focus,
+                      delta_html=_delta_html(cur["pm25"], prev["pm25"], better="down"))),
+        ("occupancy", "Occupancy", kpi_tile_html(label="Occupancy", icon="groups", value=f"{cur['occupancy']:.0f}", unit=f"/ {threshold} thr",
+                      accent=T["amber"] if cur["occupancy"] >= threshold else T["cyan"],
+                      spark_values=series["occupancy"], spark_uid="zs-occ",
+                      chart="occupancy", active_chart=focus,
+                      delta_html=_delta_html(cur["occupancy"], prev["occupancy"]))),
+        ("bpi", "Brain Power", kpi_tile_html(label="Brain Power", icon="psychology", value=_floor_text(cur["bpi"]), unit="%",
+                      accent=_bpi_color(cur["bpi"]), spark_values=series["bpi"], spark_uid="zs-bpi", tag="BPI",
+                      chart="bpi", active_chart=focus,
+                      delta_html=_delta_html(cur["bpi"], prev["bpi"], better="up", decimals=1))),
+        ("sbs", "SBS Risk", kpi_tile_html(label="SBS Risk", icon="coronavirus", value=_floor_text(cur["sbs"]), unit="/100",
+                      accent=ZONE_STATUS_COLOR[band], spark_values=series["sbs"], spark_uid="zs-sbs",
+                      tag=band.upper(), tag_is_band=True, chart="sbs", active_chart=focus,
+                      delta_html=_delta_html(cur["sbs"], prev["sbs"], better="down", decimals=1))),
+    ]
+    with st.container(key="bento_zone"):
+        for metric, label, tile in tiles:
+            clickable(f"tile_zone_{metric}", tile, on_click=_toggle_metric, args=("zone", metric), label=f"Chart {label}")
+
+
+def render_zone_metric_panel(zone: dict, zone_hist: list, times: list) -> None:
+    """Chart for the open zone tile (no-op when none is open)."""
+    metric = st.session_state.get("metric_focus_zone")
+    if metric not in ZONE_METRICS or not zone_hist:
+        return
+    render_metric_panel(
+        "zone", metric, times, [h[metric] for h in zone_hist], heading=zone["name"],
+        zone_threshold=ZONE_CLEANING_THRESHOLD[zone["type"]] if metric == "occupancy" else None,
+    )
+
+
+def _log_manager_action(severity: str, label: str, command: str, zone_name: str) -> None:
+    """on_click callback: runs *before* the next script pass, so every view
+    rendered in that pass already sees the new log entry."""
+    st.session_state.action_log.append(
+        {"timestamp": datetime.now(), "severity": severity, "label": label, "command": command, "zone": zone_name}
+    )
+
+
+def _control_head_html(icon: str, title: str, sub: str, led_text: str, led_on: bool, led_color: str) -> str:
+    return (
+        f'<div class="ace-ctl"><div class="ace-ctl-icon">{_icon(icon)}</div>'
+        f'<div style="min-width:0"><div class="ace-ctl-title">{_esc(title)}</div><div class="ace-ctl-sub">{_esc(sub)}</div></div>'
+        f'<div class="ace-led{"" if led_on else " off"}" style="--lc:{led_color}"><i></i>{_esc(led_text)}</div></div>'
+    )
+
+
+def render_manager_actions(zone: dict, reading: dict) -> None:
+    """Three industrial control modules. Cleaning dispatch is disabled below the occupancy threshold."""
+    zone_name = zone["name"]
+    threshold = ZONE_CLEANING_THRESHOLD[zone["type"]]
+    occ = reading["occupancy"]
+    armed = occ >= threshold
+    c1, c2, c3 = st.columns(3)
+
+    # Each module carries a gauge row so the three buttons line up horizontally.
+    pm_limit = 35  # same PM2.5 level evaluate_alerts() treats as sustained-high
+    pm_over = reading["pm25"] > pm_limit
+    with c1, st.container(key="ctl_filter"):
+        st.html(
+            _control_head_html("air", "Air Filter Maintenance", "Facilio ticket · inspection / replacement",
+                               "SERVICE ADVISED" if pm_over else "READY", True, T["rose"] if pm_over else T["amber"])
+            + f'<div class="ace-ctl-gauge"><span>PARTICULATE LOAD · PM2.5</span>'
+            f'<span><b>{reading["pm25"]:.0f}</b> / {pm_limit} µg/m³</span></div>'
+            f'<div class="ace-ctl-bar"><i style="width:{min(max(reading["pm25"], 0) / pm_limit, 1.0) * 100:.0f}%"></i></div>'
+        )
+        st.button(
+            "Issue Filter Ticket", key="btn_air_filter", icon=":material/confirmation_number:", width="stretch",
+            on_click=_log_manager_action,
+            args=("elevated", f"Maintenance Ticket — {zone_name}",
+                  f"Facilio >> New Ticket: Air Filter Maintenance / Replacement — {zone_name} (Requested by Facility Manager)",
+                  zone_name),
+        )
+
+    with c2, st.container(key="ctl_recal"):
+        st.html(
+            _control_head_html("tune", "Sensor Recalibration", "Facilio ticket · AM319 / VS133 sensor suite",
+                               "READY", True, T["cyan"])
+            + '<div class="ace-ctl-gauge"><span>CO₂ · TVOC · PM2.5 · TOF</span><span><b>4</b> / 4 channels</span></div>'
+            '<div class="ace-ctl-bar"><i style="width:100%"></i></div>'
+        )
+        st.button(
+            "Issue Recalibration", key="btn_recalibrate", icon=":material/precision_manufacturing:", width="stretch",
+            on_click=_log_manager_action,
+            args=("info", f"Recalibration Ticket — {zone_name}",
+                  f"Facilio >> New Ticket: Sensor Recalibration — {zone_name} (Requested by Facility Manager)",
+                  zone_name),
+        )
+
+    with c3, st.container(key="ctl_clean"):
+        pct = min(max(occ, 0) / threshold, 1.0) * 100 if threshold else 100
+        st.html(
+            _control_head_html("cleaning_services", "Cleaning Dispatch", "Wipe tables & vacuum · occupancy-gated",
+                               "ARMED" if armed else "STANDBY", armed, T["rose"])
+            + f'<div class="ace-ctl-gauge"><span>OCCUPANCY GATE</span><span><b>{occ:.0f}</b> / {threshold}</span></div>'
+            f'<div class="ace-ctl-bar{"" if armed else " off"}"><i style="width:{pct:.0f}%"></i></div>'
+        )
+        st.button(
+            "Dispatch Cleaners", key="btn_dispatch_cleaners", icon=":material/cleaning_services:", width="stretch",
+            disabled=not armed,
+            help=None if armed else f"Unlocks at occupancy ≥ {threshold} (currently {occ:.0f}).",
+            on_click=_log_manager_action,
+            args=("critical", f"Cleaning Dispatch — {zone_name}",
+                  f"Facilio >> New Ticket: Wipe Tables & Vacuum — {zone_name} (Trigger: Occupancy {occ:.0f} >= {threshold})",
+                  zone_name),
+        )
+
+
+def render_footer() -> None:
+    st.html(
+        '<div class="ace-footer"><span>Medad Technology · ACE Analytics Control Center</span>'
+        "<span>Proof of concept · all telemetry simulated</span></div>"
+    )
+
+
+# ==========================================================================
+# SCRIPT FLOW
+# ==========================================================================
+
+inject_global_css()
+
+# --------------------------------------------------------------------------
+# Session state bootstrap
+# --------------------------------------------------------------------------
+
+if "history" not in st.session_state:
+    rng = np.random.default_rng(42)
+    warmup_rows = []
+    for i in range(10):
+        co2 = 650 + rng.normal(0, 15)
+        tvoc = 150 + rng.normal(0, 10)
+        pm25 = 20 + rng.normal(0, 3)
+        occupancy = max(0, 25 + rng.normal(0, 5))
+        bpi = calc_bpi(co2)
+        health = calc_bio_hazard_score(tvoc, pm25, 3, 3)
+        sbs_score = calc_sbs_risk_score(co2, tvoc, pm25, occupancy, "Low", 3, 3)
+        warmup_rows.append(
+            {
+                "tick": i,
+                "timestamp": datetime.now(),
+                "co2": co2,
+                "tvoc": tvoc,
+                "pm25": pm25,
+                "occupancy": occupancy,
+                "bpi": bpi,
+                "health_rating": health,
+                "sbs_risk_score": sbs_score,
+            }
+        )
+    st.session_state.history = pd.DataFrame(warmup_rows)
+    st.session_state.tick = 10
+    st.session_state.action_log = []
+    st.session_state.active_alerts = set()
+    st.session_state.prev_pm25 = warmup_rows[-1]["pm25"]
+    st.session_state.zone_readings = {zone["id"]: dict(ZONE_TYPE_BASELINE[zone["type"]]) for zone in ZONES}
+
+# UI-only state. The zone selector and "drive" toggle live on the Zones view,
+# which isn't rendered while Overview is showing; re-assigning their keys every
+# run stops Streamlit's widget cleanup from discarding them in the meantime.
+# Values are validated so a stale or corrupted entry can never break a rerun.
+_ZONE_NAMES = [zone["name"] for zone in ZONES]
+_sel = st.session_state.get("selected_zone_name")
+st.session_state["selected_zone_name"] = _sel if _sel in _ZONE_NAMES else _ZONE_NAMES[0]
+st.session_state["drive_with_sidebar"] = bool(st.session_state.get("drive_with_sidebar", False))
+# Same cleanup guard for the live-feed controls, which only exist while the toggle is on
+# (and the manual dust slider, which is hidden while a live reading drives the risk).
+# Initial values live in session state (not as widget defaults) so re-assigning them
+# every run never conflicts with a widget default.
+# Which tile's chart is open on each page. Plain state, validated every run.
+for _scope, _ids in (("overview", OVERVIEW_METRICS), ("zone", ZONE_METRICS)):
+    if st.session_state.get(f"metric_focus_{_scope}") not in _ids:
+        st.session_state[f"metric_focus_{_scope}"] = None
+
+# Assigned unconditionally: re-assigning a widget's key each run stops Streamlit's
+# cleanup from discarding it while its widget isn't on screen.
+st.session_state["live_dust_on"] = bool(st.session_state.get("live_dust_on", True))
+_v = st.session_state.get("dust_risk_manual")
+st.session_state["dust_risk_manual"] = _v if _v in ("Low", "Medium", "Severe") else "Low"
+_v = st.session_state.get("live_loc")
+st.session_state["live_loc"] = _v if _v in (*live_feed.LOCATIONS, live_feed.CUSTOM) else next(iter(live_feed.LOCATIONS))
+for _k, _default in (("live_name", ""), ("live_coords", "25.2048, 55.2708")):
+    _v = st.session_state.get(_k)
+    st.session_state[_k] = _v[:120] if isinstance(_v, str) else _default
+if "zone_history" not in st.session_state:
+    st.session_state.zone_history = {zone["id"]: [] for zone in ZONES}
+if "log_seen" not in st.session_state:
+    st.session_state.log_seen = 0  # action_log length at the end of the previous run
+
+logo_b64 = (
+    load_logo_b64(str(LOGO_PATH), LOGO_PATH.stat().st_mtime, THEME_MODE == "dark") if LOGO_PATH.exists() else None
+)
+
+# --------------------------------------------------------------------------
+# Sidebar — Layer 1/2 mock inputs
+# --------------------------------------------------------------------------
+
+inputs = render_sidebar(logo_b64)
+co2, tvoc, pm25, occupancy = inputs["co2"], inputs["tvoc"], inputs["pm25"], inputs["occupancy"]
+dust_risk, flu_intensity, sickness_index = inputs["dust_risk"], inputs["flu_intensity"], inputs["sickness_index"]
+dust_live = inputs["dust_live"]
+
+# --------------------------------------------------------------------------
+# Compute this tick's readings
+# --------------------------------------------------------------------------
+
+bpi = calc_bpi(co2)
+health_rating = calc_bio_hazard_score(tvoc, pm25, flu_intensity, sickness_index)
+sbs_risk_score = calc_sbs_risk_score(co2, tvoc, pm25, occupancy, dust_risk, flu_intensity, sickness_index)
+
+readings = {
+    "co2": co2,
+    "tvoc": tvoc,
+    "pm25": pm25,
+    "occupancy": occupancy,
+    "bpi": bpi,
+    "dust_risk": dust_risk,
+    "flu_intensity": flu_intensity,
+    "sickness_index": sickness_index,
+    "sbs_risk_score": sbs_risk_score,
+}
+
+current_alert_states = evaluate_alerts(readings, st.session_state.prev_pm25)
+
+# Log only newly-activated alerts (edge-triggered) so holding sliders steady
+# doesn't spam duplicate entries every rerun.
+now = datetime.now()
+for key, is_active in current_alert_states.items():
+    was_active = key in st.session_state.active_alerts
+    if is_active and not was_active:
+        meta = ALERT_META[key]
+        st.session_state.action_log.append(
+            {
+                "timestamp": now,
+                "severity": meta["severity"],
+                "label": meta["label"],
+                "command": meta["command"](readings),
+            }
+        )
+        st.session_state.active_alerts.add(key)
+    elif not is_active and was_active:
+        st.session_state.active_alerts.discard(key)
+
+st.session_state.prev_pm25 = pm25
+
+st.session_state.tick += 1
+new_row = pd.DataFrame(
+    [
+        {
+            "tick": st.session_state.tick,
+            "timestamp": now,
+            "co2": co2,
+            "tvoc": tvoc,
+            "pm25": pm25,
+            "occupancy": occupancy,
+            "bpi": bpi,
+            "health_rating": health_rating,
+            "sbs_risk_score": sbs_risk_score,
+        }
+    ]
+)
+st.session_state.history = pd.concat([st.session_state.history, new_row], ignore_index=True).tail(200)
+
+# --------------------------------------------------------------------------
+# Overall risk status
+# --------------------------------------------------------------------------
+
+if current_alert_states["pandemic_protocol"] or bpi < 70 or sbs_risk_score >= 85:
+    risk_status = "Critical"
+elif any(current_alert_states.values()):
+    risk_status = "Elevated"
+else:
+    risk_status = "Normal"
+
+# --------------------------------------------------------------------------
+# Zone simulation — runs every rerun regardless of which view is visible
+# --------------------------------------------------------------------------
+
+selected_zone = next(zone for zone in ZONES if zone["name"] == st.session_state["selected_zone_name"])
+drive_with_sidebar = st.session_state["drive_with_sidebar"]
+
+# Update every zone's readings for this rerun: the selected+driven zone takes
+# the live sidebar values directly, everything else drifts on its own.
+_zone_rng = np.random.default_rng(st.session_state.tick)
+for zone in ZONES:
+    zid = zone["id"]
+    if drive_with_sidebar and zid == selected_zone["id"]:
+        st.session_state.zone_readings[zid] = {
+            "co2": co2,
+            "tvoc": tvoc,
+            "pm25": pm25,
+            "occupancy": occupancy,
+        }
+    else:
+        st.session_state.zone_readings[zid] = simulate_zone_step(
+            zone["type"], st.session_state.zone_readings[zid], _zone_rng
+        )
+
+zone_metrics = compute_zone_metrics(st.session_state.zone_readings, dust_risk, flu_intensity, sickness_index)
+
+# Per-zone rolling history (UI-only) feeds the zone tiles' sparklines and deltas.
+for zone in ZONES:
+    zid = zone["id"]
+    snapshot = dict(st.session_state.zone_readings[zid])
+    snapshot.update(bpi=zone_metrics[zid]["bpi"], sbs=zone_metrics[zid]["score"])
+    st.session_state.zone_history[zid] = (st.session_state.zone_history[zid] + [snapshot])[-40:]
+st.session_state.zone_history_t = (st.session_state.get("zone_history_t", []) + [now.strftime("%H:%M:%S")])[-40:]
+
+# --------------------------------------------------------------------------
+# Render
+# --------------------------------------------------------------------------
+# Views are switched by a radio, so only the active view renders. Manager
+# actions write to action_log via on_click callbacks, which Streamlit runs
+# *before* the script — so the log is complete before any view reads it, the
+# same guarantee the old "process Zones tab first" ordering provided.
+
+log_new_from = st.session_state.log_seen
+view, theme_choice = render_header(risk_status, sum(current_alert_states.values()), st.session_state.tick, now, logo_b64)
+
+# Safety net: the palette was resolved before the theme control rendered. They
+# agree by construction, but if they ever diverge, redraw once with the control's value.
+if theme_choice in THEME_PALETTES and theme_choice != THEME_MODE:
+    st.rerun()
+
+if view == NAV_ZONES:
+    n_alarm = sum(1 for m in zone_metrics.values() if m["band"] in ("High", "Severe"))
+    section_header(
+        "Layer 1 · Sensing — 13 independently monitored zones",
+        "Floor Plan & Zone Management",
+        _chip(f"{n_alarm} zones in alarm", T["rose"] if n_alarm else T["emerald"])
+        + _chip(f"Dust {dust_risk}{' · live' if dust_live else ''}", T["amber"] if dust_risk != "Low" else None),
+    )
+
+    with st.container(key="zone_layout"):
+        plan_col, panel_col = st.columns([2.6, 1], gap="medium")
+    with plan_col:
+        render_floor_plan(st.session_state.zone_readings, zone_metrics, selected_zone["id"])
+    with panel_col:
+        with st.container(key="card_zone_ctl"):
+            st.html('<div class="ace-card-kicker">Zone control</div><div class="ace-card-big">Focus a zone</div>')
+            st.selectbox("Select Zone", _ZONE_NAMES, key="selected_zone_name")
+            st.toggle(
+                "Drive with sidebar Layer 1 sliders",
+                key="drive_with_sidebar",
+                help="When on, this zone's readings are taken directly from the CO2/TVOC/PM2.5/Occupancy "
+                "sliders in the sidebar instead of auto-simulating, so you can script a scenario for one room.",
+            )
+            st.html(build_zone_summary_html(zone_metrics))
+
+    sel_metrics = zone_metrics[selected_zone["id"]]
+    section_header(
+        f"Zone telemetry · {_zone_code(selected_zone)}",
+        selected_zone["name"],
+        _chip(selected_zone["type"].replace("_", " "))
+        + _chip(f"SBS {sel_metrics['band']} · {_floor_text(sel_metrics['score'])}", ZONE_STATUS_COLOR[sel_metrics["band"]])
+        + _chip("Sidebar-driven" if drive_with_sidebar else "Auto-simulated", T["cyan"] if drive_with_sidebar else None)
+        + _chip("Click a tile to chart it", T["cyan"]),
+    )
+    render_zone_kpis(selected_zone, st.session_state.zone_history[selected_zone["id"]], sel_metrics)
+    render_zone_metric_panel(selected_zone, st.session_state.zone_history[selected_zone["id"]], st.session_state.zone_history_t)
+
+    section_header("Layer 2 · Integration / Middleware", "Manager Actions", _chip("Facilio CMMS"))
+    render_manager_actions(selected_zone, st.session_state.zone_readings[selected_zone["id"]])
+
+    zone_entries = [(i, e) for i, e in enumerate(st.session_state.action_log) if e.get("zone") == selected_zone["name"]]
+    section_header("Audit trail", f"Recent Actions — {selected_zone['name']}")
+    render_terminal_log(
+        zone_entries,
+        title=f"ace-ops@facilio : ~/zones/{selected_zone['id']} — tail -f tickets.log",
+        new_from=log_new_from,
+        empty_hint="no manager actions logged for this zone yet",
+        max_entries=10,
+        height=280,
+        prompt="ace@facilio",
+    )
+else:
+    render_alert_banners(current_alert_states, readings)
+
+    section_header("Layer 1 · Intelligence", "Building Vitals", _chip("Click a tile to chart it", T["cyan"]) + _chip(f"Updated {now:%H:%M:%S}"))
+    render_kpi_metrics(
+        st.session_state.history, readings, health_rating, risk_status, current_alert_states,
+        zones_in_alarm=sum(1 for m in zone_metrics.values() if m["band"] in ("High", "Severe")),
+        events_logged=len(st.session_state.action_log),
+    )
+    _ov_times, _ov_series = overview_metric_series(st.session_state.history)
+    _ov_focus = st.session_state.get("metric_focus_overview")
+    if _ov_focus in _ov_series:
+        render_metric_panel("overview", _ov_focus, _ov_times, _ov_series[_ov_focus], heading="Building")
+
+    section_header(
+        "Layer 2 · Network / Model",
+        "Live Telemetry Trends",
+        _chip(f"Last {min(TREND_WINDOW, len(st.session_state.history))} ticks"),
+    )
+    render_trend_charts(st.session_state.history)
+
+    section_header(
+        "Layer 3 · Integration / Middleware",
+        "Facility Management Automation Log",
+        _chip("BACnet/IP", T["proto_bacnet"]) + _chip("Facilio", T["proto_facilio"]),
+    )
+    log_col, rules_col = st.columns([2.3, 1], gap="medium")
+    with log_col:
+        render_terminal_log(
+            list(enumerate(st.session_state.action_log)),
+            title="ace-ops@niagara4 : ~/automation — tail -f bacnet_dispatch.log",
+            new_from=log_new_from,
+            empty_hint="awaiting events — adjust the sidebar telemetry to trigger a scenario",
+            height=420,
+        )
+    with rules_col:
+        render_rules_panel(current_alert_states, st.session_state.action_log)
+
+render_footer()
+st.session_state.log_seen = len(st.session_state.action_log)

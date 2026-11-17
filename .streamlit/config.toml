@@ -1,0 +1,32 @@
+[server]
+headless = true
+
+[client]
+# Hide Streamlit's developer menu / deploy button so the custom sticky header
+# owns the top of the canvas.
+toolbarMode = "minimal"
+
+[theme]
+base = "dark"
+primaryColor = "#06B6D4"
+backgroundColor = "#0F111A"
+secondaryBackgroundColor = "#1A1E29"
+textColor = "#E6E9F0"
+borderColor = "#2A2F3D"
+showWidgetBorder = true
+baseRadius = "2px"
+buttonRadius = "2px"
+baseFontSize = 14
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap, sans-serif"
+headingFont = "Space Grotesk:https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&display=swap, Inter, sans-serif"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap, monospace"
+greenColor = "#10B981"
+orangeColor = "#F59E0B"
+redColor = "#F43F5E"
+blueColor = "#3B82F6"
+chartCategoricalColors = ["#06B6D4", "#3B82F6", "#10B981", "#F59E0B", "#F43F5E", "#A78BFA"]
+
+[theme.sidebar]
+backgroundColor = "#0B0D14"
+secondaryBackgroundColor = "#141824"
+borderColor = "#2A2F3D"
