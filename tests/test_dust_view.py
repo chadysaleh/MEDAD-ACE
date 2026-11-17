@@ -59,8 +59,8 @@ def readings(pm_of):
 class TestPayload(unittest.TestCase):
     def test_level_mapping(self):
         zr = readings(lambda z: 20.0)
-        self.assertEqual(payload("Low", zr, "dark")["level"], 0)
-        self.assertEqual(payload("Medium", zr, "dark")["level"], 0.4)
+        self.assertEqual(payload("Low", zr, "dark")["level"], 0.2)
+        self.assertEqual(payload("Medium", zr, "dark")["level"], 0.6)
         self.assertEqual(payload("Severe", zr, "dark")["level"], 1)
         for bad in ("severe", "", "High", None, 3, 1.0, ["Severe"], {"x": 1}, float("nan")):
             self.assertEqual(payload(bad, zr, "dark")["level"], 0, bad)
@@ -210,7 +210,7 @@ class TestToggleInTheApp(AppCase):
     def test_manual_dust_drives_the_level(self):
         at = self.new_app(live=False)
         at.toggle(key="dust_storm_on").set_value(True).run()
-        for level, want in (("Low", 0.0), ("Medium", 0.4), ("Severe", 1.0), ("Low", 0.0)):
+        for level, want in (("Low", 0.2), ("Medium", 0.6), ("Severe", 1.0), ("Low", 0.2)):
             at.select_slider(key="dust_risk_manual").set_value(level).run()
             self.assertFalse(at.exception, at.exception)
             self.assertEqual(self.dust_payload(at)["level"], want, level)
@@ -297,7 +297,7 @@ class TestFuzzWithDustView(AppCase):
             self.assertEqual(len(comps), 1 if (on and view == "zones") else 0, f"step {i} {action}")
             if comps:
                 p = json.loads(comps[0].proto.json)
-                self.assertIn(p["level"], (0.0, 0.4, 1.0))
+                self.assertIn(p["level"], (0.2, 0.6, 1.0))
                 self.assertTrue(all(0.0 <= v <= 1.0 for v in p["rooms"].values()))
 
     def test_fuzz_sim_off(self):

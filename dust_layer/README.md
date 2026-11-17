@@ -11,7 +11,7 @@ Built by `dust_view_payload()` in app.py (pure; clamps and validates everything)
 ```
 {
   "v": 1,
-  "level": 0 | 0.4 | 1,          # dust_risk Low / Medium / Severe (live feed or manual); anything else 0
+  "level": 0.2 | 0.6 | 1,          # dust_risk Low / Medium / Severe (live feed or manual); anything else 0
   "wind": "north",               # the dust blows from the plan's north edge to the south
   "rooms": {"office_1": 0.42, …}, # every zone id: its PM2.5 normalised 0..1 over its type's
                                   # ZONE_TYPE_BOUNDS pm25 range, 3 decimals; bad values 0
@@ -27,7 +27,7 @@ The client ignores a payload equal to the last one. A payload without `v: 1` is 
   returns a cleanup that Streamlit calls only on unmount.
 - One `<canvas class="ace-dust-canvas">` appended to `.st-key-bp_plan`, z-index 12,
   `pointer-events: none` (rooms 8, people figures 14, hovered room 30).
-- The level eases over about 3 s; rooms' haze eases with it. Streaks only from Medium up.
+- The level eases over about 3 s; rooms' haze eases with it. Low = a faint drift, Medium = clear blowing dust with clouds, Severe = a dense storm.
 - Performance: requestAnimationFrame only; particle budget = plan area / 1300 px², capped at 400,
   cut by 30 % whenever the frame time stays above 20 ms for 1 s (never below 60); device pixel
   ratio capped at 2; delta-time motion; paused while `document.hidden`; no DOM reads or

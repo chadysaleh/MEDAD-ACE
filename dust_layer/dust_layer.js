@@ -25,8 +25,10 @@ const ZONE_IDS = [
   'office_1', 'office_2', 'office_3', 'office_4', 'office_5', 'office_6', 'loft',
   'meeting_room_1', 'meeting_room_2', 'meeting_room_3', 'meeting_room_4', 'meeting_room_5', 'meeting_room_6',
 ];
-const MAX_PARTICLES = 400;       // hard cap
-const AREA_PER_PARTICLE = 1300;  // CSS px² of plan per particle at Severe
+const MAX_PARTICLES = 600;       // hard cap
+const AREA_PER_PARTICLE = 900;   // CSS px² of plan per particle at Severe
+const WX = 0.5, WY = 0.866;      // wind direction (unit): blowing from the north-west toward the south-east
+const N_CLOUDS = 5;
 const MIN_BUDGET = 60;           // auto-reduce never goes below this
 const SLOW_MS = 20;              // frame time that counts as slow ...
 const SLOW_FOR_MS = 1000;        // ... when it lasts this long: budget x 0.7
@@ -36,8 +38,8 @@ const MAX_DPR = 2;
 // it). ROOM: a room's extra haze at normalised PM2.5 1 and Severe dust. CAP: the combined haze over
 // any room (and so over its text) never exceeds this. STREAK: [far, near] streak alpha at Severe.
 const ALPHA = {
-  dark: { haze: 0.10, room: 0.13, cap: 0.24, streak: [0.30, 0.55] },
-  light: { haze: 0.08, room: 0.12, cap: 0.22, streak: [0.38, 0.62] },
+  dark: { haze: 0.07, room: 0.13, cap: 0.20, cloud: 0.11, streak: [0.50, 0.85] },
+  light: { haze: 0.06, room: 0.12, cap: 0.19, cloud: 0.09, streak: [0.60, 0.90] },
 };
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -87,6 +89,10 @@ function singleton() {
   let seeded = false, budget = MAX_PARTICLES, active = 0, reductions = 0;
   let raf = 0, lastT = 0, slowFor = 0, ema = 16.7, clock = 0, fresh = true, frames = 0;
   let hazeA = 0, maxRoomA = 0;
+  const sprite = document.createElement('canvas'); sprite.width = sprite.height = 128;
+  let spriteRgb = '';
+  const CL = [];   // clouds: phase 0..1 along the wind path, speed, size (x plan min side), y offset 0..1, lobes
+  for (let i = 0; i < N_CLOUDS; i++) CL.push({ ph: i / N_CLOUDS + Math.random() * 0.1, sp: 0.045 + Math.random() * 0.03, sz: 0.32 + Math.random() * 0.28, off: Math.random(), sq: 1.4 + Math.random() * 0.8 });
   const listeners = [];
   let ro = null;
   const mq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
@@ -121,6 +127,16 @@ function singleton() {
     const o = rgbOf(cs.getPropertyValue('--ace-orange'));
     if (a) { rgbAmber = a; amber = 'rgb(' + a + ')'; }
     if (o) orange = 'rgb(' + o + ')';
+    if (spriteRgb !== rgbAmber) {   // soft round dust cloud, drawn once per colour
+      spriteRgb = rgbAmber;
+      const sx = sprite.getContext('2d');
+      sx.clearRect(0, 0, 128, 128);
+      const g = sx.createRadialGradient(64, 64, 0, 64, 64, 64);
+      g.addColorStop(0, 'rgba(' + rgbAmber + ',1)');
+      g.addColorStop(0.5, 'rgba(' + rgbAmber + ',0.45)');
+      g.addColorStop(1, 'rgba(' + rgbAmber + ',0)');
+      sx.fillStyle = g; sx.fillRect(0, 0, 128, 128);
+    }
   }
 
   // Canvas size, room rectangles (relative to the plan's padding box), colours and the haze gradient.
@@ -157,15 +173,20 @@ function singleton() {
 
   function seed() {
     seeded = W > 0 && H > 0;
-    for (let i = 0; i < MAX_PARTICLES; i++) spawn(i, Math.random() * (H + 40) - 20);
+    for (let i = 0; i < MAX_PARTICLES; i++) spawn(i, true);
   }
 
-  function spawn(i, y) {
-    const k = i * 6, near = Math.random() < 0.4 ? 1 : 0;
-    P[k] = Math.random() * (W + 40) - 20;
-    P[k + 1] = y;
-    P[k + 2] = near ? 170 + Math.random() * 110 : 90 + Math.random() * 70;
-    P[k + 3] = near ? 7 + Math.random() * 9 : 4 + Math.random() * 5;
+  // New particle on the wind's upwind edges (north, then west), or anywhere when seeding (seedAny).
+  function spawn(i, seedAny) {
+    const k = i * 6, near = Math.random() < 0.45 ? 1 : 0;
+    const len = near ? 12 + Math.random() * 22 : 6 + Math.random() * 10;
+    if (seedAny) { P[k] = Math.random() * W; P[k + 1] = Math.random() * H; }
+    else {
+      const t = Math.random() * (W + H * (WX / WY));
+      if (t < W) { P[k] = t; P[k + 1] = -len; } else { P[k] = -len; P[k + 1] = (t - W) * (WY / WX) * Math.random(); }
+    }
+    P[k + 2] = near ? 230 + Math.random() * 130 : 120 + Math.random() * 80;
+    P[k + 3] = len;
     P[k + 4] = Math.random() * 6.283;
     P[k + 5] = near;
   }
@@ -213,16 +234,17 @@ function singleton() {
       roomE[i] += (roomT[i] - roomE[i]) * k;
       if (Math.abs(roomT[i] - roomE[i]) < 0.002) roomE[i] = roomT[i]; else easing = true;
     }
-    active = still || level < 0.04 ? 0 : Math.round(budget * Math.pow(level, 1.3));
+    active = still || level < 0.04 ? 0 : Math.round(budget * (0.18 + 0.82 * level));
     if (!active) return easing;
     clock += dt;
-    const gust = 0.6 + 0.4 * level;
+    const gust = (0.7 + 0.5 * level) * (1 + 0.18 * Math.sin(clock * 0.9));   // gusting wind
     for (let i = 0; i < active; i++) {
       const j = i * 6;
       const v = P[j + 2] * gust;
-      P[j + 1] += v * dt;                                       // wind from the north: southward
-      P[j] += (v * 0.1 + Math.sin(P[j + 4] + clock * 1.3) * 14) * dt;
-      if (P[j + 1] - P[j + 3] > H || P[j] > W + 30) spawn(i, -P[j + 3] - Math.random() * 30);
+      const w = Math.sin(P[j + 4] + clock * 1.7) * 18;           // turbulence across the wind
+      P[j] += (WX * v - WY * w) * dt;
+      P[j + 1] += (WY * v + WX * w) * dt;
+      if (P[j + 1] - P[j + 3] > H || P[j] - P[j + 3] > W) spawn(i, false);
     }
     return true;
   }
@@ -250,20 +272,33 @@ function singleton() {
       ctx.globalAlpha = a;
       ctx.fillRect(rx[i], ry[i], rw[i], rh[i]);
     }
+    // clouds: big soft dust banks sweeping along the wind (from Medium up)
+    const cl = A.cloud * Math.max(0, (level - 0.15) / 0.85);
+    if (cl > 0.004 && spriteRgb) {
+      const m = Math.min(W, H), reach = W * WX + H * WY;
+      for (let i = 0; i < N_CLOUDS; i++) {
+        const c = CL[i], size = m * c.sz;
+        const along = ((c.ph + clock * c.sp) % 1) * (reach + size * 2) - size;   // 0..reach along the wind
+        const across = (c.off - 0.5) * (W * WY + H * WX);
+        const cx = W * 0.5 + (along - reach * 0.5) * WX - across * WY, cy = H * 0.5 + (along - reach * 0.5) * WY + across * WX;
+        ctx.globalAlpha = cl;
+        ctx.drawImage(sprite, cx - size * c.sq * 0.5, cy - size * 0.5, size * c.sq, size);
+      }
+    }
     // streaks: far layer then near layer, one path each
     if (active) {
-      const fade = Math.min(1, level * 1.5);
+      const fade = 0.55 + 0.45 * level;
       for (let layer = 0; layer < 2; layer++) {
         ctx.globalAlpha = A.streak[layer] * fade;
         ctx.strokeStyle = layer ? amber : orange;
-        ctx.lineWidth = layer ? 1.4 : 0.9;
+        ctx.lineWidth = layer ? 1.7 : 1.1;
         ctx.beginPath();
         for (let i = 0; i < active; i++) {
           const j = i * 6;
           if (P[j + 5] !== layer) continue;
           const x = P[j], y = P[j + 1], len = P[j + 3];
           ctx.moveTo(x, y);
-          ctx.lineTo(x - len * 0.1, y - len);
+          ctx.lineTo(x - WX * len, y - WY * len);
         }
         ctx.stroke();
       }

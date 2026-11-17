@@ -3522,11 +3522,11 @@ try:
 except Exception:  # missing files: the toggle then simply shows nothing
     _dust_layer = None
 
-DUST_VIEW_LEVEL = {"Low": 0.0, "Medium": 0.4, "Severe": 1.0}
+DUST_VIEW_LEVEL = {"Low": 0.2, "Medium": 0.6, "Severe": 1.0}
 
 
 def dust_view_payload(dust_risk, zone_readings, theme) -> dict:
-    """The dust storm view's data (dust_layer/README.md): the dust level (0 / 0.4 / 1 for dust_risk
+    """The dust storm view's data (dust_layer/README.md): the dust level (0.2 / 0.6 / 1 for dust_risk
     Low / Medium / Severe, anything else 0), the wind direction, every zone's PM2.5 normalised 0..1 over
     its type's ZONE_TYPE_BOUNDS pm25 range (3 decimals; a missing or bad reading 0) and the theme
     ("dark" unless "light"). Pure: never raises, whatever it is given."""
