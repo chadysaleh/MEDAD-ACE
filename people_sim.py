@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 __all__ = [
-    "SIM_CAPACITY", "CORRIDOR", "STEP_SECONDS", "STEP_TOLERANCE", "ENTRANCE",
+    "SIM_CAPACITY", "CORRIDOR", "STEP_SECONDS", "STEP_TOLERANCE", "ENTRANCE", "FLOOR_WEIGHT",
     "Person", "SimState",
     "new_state", "max_population", "population", "occupancy", "corridor_count",
     "add_person", "remove_person", "move_person", "apply_event",
@@ -124,6 +124,15 @@ COUPLING = {
     },
 }
 _DEFAULT_GAIN = {"co2": 0.5, "tvoc": 0.6, "pm25": 0.2}
+
+# Building aggregate: each zone is weighted by its headcount plus this floor
+# weight (in people). With 4.0 two people in a full office (about 1050 ppm)
+# lift the building CO2 by about 50 ppm instead of making that office the
+# building. Measured on the natural floor (12 seeds x 500 steps, the app's
+# coupled loop) the building CO2 passes the HVAC threshold (BPI < 85, about
+# 886 ppm) only between about 21 and 23 people of 33, and it wobbles less
+# around it; 0.0 would be the pure occupancy-weighted mean.
+FLOOR_WEIGHT = 4.0
 _AIR_FIELDS = ("co2", "tvoc", "pm25")
 
 
@@ -158,7 +167,7 @@ class SimState:
     tick: int = 0                  # sim step counter
     next_id: int = 1               # ids are never reused
     people: dict = field(default_factory=dict)        # id -> Person, in id order
-    last_step_time: Optional[float] = None            # wall clock of the last step (None = clock not started)
+    last_step_time: Optional[float] = None            # schedule anchor: nominal time of the last step (None = clock not started)
     seen_events: dict = field(default_factory=dict)   # (cid, seq) -> None, oldest first, bounded
 
 
@@ -556,13 +565,22 @@ def advance(state: SimState, now: float, max_steps: int = 3) -> int:
     - The first call after creation (``last_step_time is None``) only starts the
       clock and runs nothing. Set ``state.last_step_time = None`` to restart the
       clock the same way after the simulation has been switched off and on.
-    - Steps due = floor((now - last_step_time + STEP_TOLERANCE) / STEP_SECONDS),
-      capped at ``max_steps``.
-    - Whenever at least one step runs, the clock is reset to ``now``. So a long
-      gap runs ``max_steps`` steps once and the rest of the backlog is dropped:
-      there is never a burst later, and consecutive single steps are never
-      closer than STEP_SECONDS - STEP_TOLERANCE.
-    - A clock that went backwards, or a non-finite ``now``, runs nothing.
+    - Steps due = floor((now - last_step_time + STEP_TOLERANCE) / STEP_SECONDS).
+      ``last_step_time`` is the schedule's anchor: the nominal time of the last
+      step, not the time of the call that ran it.
+    - When 1 to ``max_steps`` steps are due they all run and the anchor moves
+      on by exactly that many intervals, so the delay of the call that runs a
+      step (timer jitter, render time) is not added to the schedule: the
+      long-run rate is one step per STEP_SECONDS. A call that lands up to
+      STEP_TOLERANCE early still runs its step (the anchor may then be that
+      little ahead of ``now``).
+    - When more than ``max_steps`` are due (a long pause) only ``max_steps``
+      run and the anchor is reset to ``now``: the rest of the backlog is
+      dropped and there is never a burst later.
+    - Never more than ``max_steps`` steps in one call; a second call at the same
+      instant runs nothing.
+    - A clock that went backwards (more than STEP_TOLERANCE before the anchor),
+      or a non-finite ``now``, runs nothing; the former restarts the clock.
     """
     try:
         now = float(now)
@@ -571,13 +589,19 @@ def advance(state: SimState, now: float, max_steps: int = 3) -> int:
     if not math.isfinite(now):
         return 0
     last = state.last_step_time
-    if last is None or now < last:
+    if last is None or now < last - STEP_TOLERANCE:
         state.last_step_time = now
         return 0
     due = int((now - last + STEP_TOLERANCE) // STEP_SECONDS)
-    count = min(due, max(0, int(max_steps)))
-    if due > 0:
-        state.last_step_time = now
+    if due <= 0:
+        return 0
+    cap = max(0, int(max_steps))
+    if due > cap:
+        count = cap
+        state.last_step_time = now           # drop the backlog
+    else:
+        count = due
+        state.last_step_time = last + due * STEP_SECONDS
     for _ in range(count):
         step(state)
     return count
@@ -666,15 +690,18 @@ def coupled_zone_step(zone_type: str, prev: dict, people: int, sim_cap: int, rng
 
 
 def building_aggregate(zone_readings: dict, occ: dict) -> dict:
-    """Building CO2 / TVOC / PM2.5 as the occupancy-weighted mean of the zone readings.
+    """Building CO2 / TVOC / PM2.5 as a weighted mean of the zone readings.
 
-    ``occ`` is ``occupancy(state)``. People in the corridor are in no zone and
-    weight nothing. With nobody in any room the plain mean over all zones is used.
+    Zone weight = headcount + FLOOR_WEIGHT, where ``occ`` is ``occupancy(state)``.
+    Busy rooms count for more, but every room keeps a floor weight, so a few
+    people in one room cannot swing the whole building. People in the corridor
+    are in no zone and add no weight. With nobody in any room all weights are
+    equal: the plain mean over all zones.
     """
     zone_ids = list(zone_readings)
     if not zone_ids:
         return {name: 0.0 for name in _AIR_FIELDS}
-    weights = [max(0.0, float(occ.get(zid, 0))) for zid in zone_ids]
+    weights = [max(0.0, float(occ.get(zid, 0))) + FLOOR_WEIGHT for zid in zone_ids]
     total = sum(weights)
     if total <= 0:
         weights, total = [1.0] * len(zone_ids), float(len(zone_ids))

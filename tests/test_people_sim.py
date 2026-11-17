@@ -615,30 +615,111 @@ class TestCoupledTelemetry(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 class TestBuildingAggregate(unittest.TestCase):
+    """Zone weight = headcount + FLOOR_WEIGHT (4 people). Hand-computed with w0 = 4 throughout,
+    so every expected value below changes (and the test fails) if the floor weight is 0."""
+
+    def test_floor_weight_constant(self):
+        self.assertEqual(ps.FLOOR_WEIGHT, 4.0)
+
     def test_hand_computed_cases(self):
         readings = {
             "a": {"co2": 600.0, "tvoc": 100.0, "pm25": 10.0, "occupancy": 1.0},
             "b": {"co2": 1000.0, "tvoc": 300.0, "pm25": 30.0, "occupancy": 3.0},
             "c": {"co2": 800.0, "tvoc": 200.0, "pm25": 20.0, "occupancy": 0.0},
         }
+        # Weights a = 1 + 4 = 5, b = 3 + 4 = 7, c = 0 + 4 = 4; total 16.
         agg = ps.building_aggregate(readings, {"a": 1, "b": 3, "c": 0})
         self.assertEqual(set(agg), {"co2", "tvoc", "pm25"})
-        self.assertAlmostEqual(agg["co2"], (600 + 3 * 1000) / 4)          # 900
-        self.assertAlmostEqual(agg["tvoc"], (100 + 3 * 300) / 4)          # 250
-        self.assertAlmostEqual(agg["pm25"], (10 + 3 * 30) / 4)            # 25
-        # Empty floor: plain mean over all zones.
+        self.assertAlmostEqual(agg["co2"], (5 * 600 + 7 * 1000 + 4 * 800) / 16)     # 825
+        self.assertAlmostEqual(agg["co2"], 825.0)
+        self.assertAlmostEqual(agg["tvoc"], (5 * 100 + 7 * 300 + 4 * 200) / 16)     # 212.5
+        self.assertAlmostEqual(agg["tvoc"], 212.5)
+        self.assertAlmostEqual(agg["pm25"], (5 * 10 + 7 * 30 + 4 * 20) / 16)        # 21.25
+        self.assertAlmostEqual(agg["pm25"], 21.25)
+        # Empty floor: all weights 4, the plain mean over all zones.
         empty = ps.building_aggregate(readings, {"a": 0, "b": 0, "c": 0})
         self.assertAlmostEqual(empty["co2"], 800.0)
         self.assertAlmostEqual(empty["tvoc"], 200.0)
         self.assertAlmostEqual(empty["pm25"], 20.0)
-        # A single occupied room is the building.
+        # A single occupied room no longer is the building: weights 4, 6, 4; total 14.
         single = ps.building_aggregate(readings, {"a": 0, "b": 2, "c": 0})
-        self.assertEqual(single, {"co2": 1000.0, "tvoc": 300.0, "pm25": 30.0})
-        # Weights come from ``occ``, not from the readings' own occupancy field.
+        self.assertAlmostEqual(single["co2"], (4 * 600 + 6 * 1000 + 4 * 800) / 14)  # 828.57
+        self.assertAlmostEqual(single["co2"], 11600 / 14)
+        self.assertAlmostEqual(single["tvoc"], 3000 / 14)
+        self.assertAlmostEqual(single["pm25"], 300 / 14)
+        self.assertLess(single["co2"], 1000.0)
+        # Weights come from ``occ``, not from the readings' own occupancy field: 7, 5, 4; total 16.
         other = ps.building_aggregate(readings, {"a": 3, "b": 1, "c": 0})
-        self.assertAlmostEqual(other["co2"], (3 * 600 + 1000) / 4)
+        self.assertAlmostEqual(other["co2"], (7 * 600 + 5 * 1000 + 4 * 800) / 16)   # 775
+        self.assertAlmostEqual(other["co2"], 775.0)
         for value in agg.values():
             self.assertIs(type(value), float)
+
+    def test_empty_floor_is_the_plain_mean(self):
+        readings = {z: {"co2": 500.0 + 37 * i, "tvoc": 90.0 + 11 * i, "pm25": 8.0 + 1.5 * i, "occupancy": 0.0}
+                    for i, z in enumerate(ZONE_IDS)}
+        agg = ps.building_aggregate(readings, {z: 0 for z in ZONE_IDS})
+        for name in AIR:
+            self.assertAlmostEqual(agg[name], sum(r[name] for r in readings.values()) / 13, places=9)
+        # Missing entries in ``occ`` count as empty rooms.
+        self.assertEqual(ps.building_aggregate(readings, {}), agg)
+
+    def test_one_occupied_room_cannot_dominate(self):
+        readings = {z["id"]: dict(BASELINE[z["type"]]) for z in ZONES}
+        readings["office_1"]["co2"] = 1050.0                     # two people, a full office at steady state
+        occ = {z: 0 for z in ZONE_IDS}
+        occ["office_1"] = 2
+        agg = ps.building_aggregate(readings, occ)
+        others = 5 * 600 + 700 + 6 * 650                         # the other 12 rooms at baseline
+        self.assertAlmostEqual(agg["co2"], (6 * 1050 + 4 * others) / (6 + 12 * 4))   # 679.63
+        self.assertAlmostEqual(agg["co2"], 36700 / 54)
+        self.assertLess(agg["co2"], 700.0)                       # well below the office ...
+        self.assertGreater(1050.0 - agg["co2"], 300.0)
+        self.assertLess(APP["calc_bpi"](1050.0), 85.0)           # ... which is in HVAC-flush territory itself
+        self.assertGreater(APP["calc_bpi"](agg["co2"]), 95.0)    # the building is not
+        # It still moves the building, a little.
+        self.assertGreater(agg["co2"], (others + 600.0) / 13 + 40.0)   # empty-floor mean is about 631
+
+    def test_weight_grows_with_occupancy(self):
+        readings = {z: {"co2": 600.0, "tvoc": 100.0, "pm25": 10.0, "occupancy": 0.0} for z in ZONE_IDS}
+        readings["loft"] = {"co2": 1100.0, "tvoc": 400.0, "pm25": 30.0, "occupancy": 0.0}   # the worst room
+        readings["office_2"] = {"co2": 450.0, "tvoc": 50.0, "pm25": 5.0, "occupancy": 0.0}  # the best room
+        for zid, sign in (("loft", 1), ("office_2", -1)):
+            values = []
+            for n in range(0, 4):
+                occ = {z: 1 for z in ZONE_IDS}
+                occ[zid] = n
+                values.append(ps.building_aggregate(readings, occ))
+            for name in AIR:
+                series = [v[name] for v in values]
+                steps = [sign * (b - a) for a, b in zip(series, series[1:])]
+                self.assertTrue(all(d > 0 for d in steps), f"{zid} {name}: {series}")
+        # Exactly: one more person in the loft (weight 5 -> 6) shifts CO2 by a known amount.
+        occ = {z: 1 for z in ZONE_IDS}
+        base = ps.building_aggregate(readings, occ)["co2"]
+        occ["loft"] = 2
+        more = ps.building_aggregate(readings, occ)["co2"]
+        total_before = 13 * 5
+        sum_before = 5 * (11 * 600 + 1100 + 450)
+        self.assertAlmostEqual(base, sum_before / total_before)
+        self.assertAlmostEqual(more, (sum_before + 1100) / (total_before + 1))
+
+    def test_bounds(self):
+        rnd = random.Random(5)
+        for _ in range(300):
+            readings = {z: {"co2": rnd.uniform(400, 2000), "tvoc": rnd.uniform(0, 900), "pm25": rnd.uniform(0, 120),
+                            "occupancy": 0.0} for z in ZONE_IDS}
+            occ = {z: rnd.choice([0, 0, 1, 2, 3]) for z in ZONE_IDS}
+            agg = ps.building_aggregate(readings, occ)
+            for name in AIR:
+                lo = min(r[name] for r in readings.values())
+                hi = max(r[name] for r in readings.values())
+                self.assertTrue(lo - 1e-9 <= agg[name] <= hi + 1e-9)
+                self.assertIs(type(agg[name]), float)
+        # Garbage-free edge cases: no zones, negative counts treated as empty.
+        self.assertEqual(ps.building_aggregate({}, {}), {"co2": 0.0, "tvoc": 0.0, "pm25": 0.0})
+        r2 = {"a": {"co2": 600.0, "tvoc": 100.0, "pm25": 10.0}, "b": {"co2": 1000.0, "tvoc": 300.0, "pm25": 30.0}}
+        self.assertAlmostEqual(ps.building_aggregate(r2, {"a": -5, "b": 0})["co2"], 800.0)
 
     def test_corridor_people_weight_nothing(self):
         state = fresh(2)
@@ -651,7 +732,9 @@ class TestBuildingAggregate(unittest.TestCase):
         self.assertAlmostEqual(agg["co2"], (1200 + 5 * 600 + 700 + 6 * 650) / 13)   # still the plain mean
         self.assertEqual(ps.move_person(state, 1, "office_1"), (True, "ok"))
         agg = ps.building_aggregate(readings, ps.occupancy(state))
-        self.assertAlmostEqual(agg["co2"], 1200.0)                                   # one room occupied
+        # office_1 now weighs 1 + 4 = 5, the other 12 rooms 4 each: total 53.
+        self.assertAlmostEqual(agg["co2"], (5 * 1200 + 4 * (5 * 600 + 700 + 6 * 650)) / 53)   # 686.79
+        self.assertAlmostEqual(agg["co2"], 36400 / 53)
 
     def test_whole_floor(self):
         state = filled(MAX_POP, seed=1)
@@ -663,8 +746,35 @@ class TestBuildingAggregate(unittest.TestCase):
         agg = ps.building_aggregate(readings, occ)
         in_rooms = sum(occ.values())
         self.assertEqual(in_rooms + ps.corridor_count(state), MAX_POP)
-        self.assertAlmostEqual(agg["co2"], sum(occ[z] * readings[z]["co2"] for z in ZONE_IDS) / in_rooms)
+        total = in_rooms + 4 * 13
+        self.assertAlmostEqual(agg["co2"], sum((occ[z] + 4) * readings[z]["co2"] for z in ZONE_IDS) / total)
         self.assertEqual(json.loads(json.dumps(agg)), agg)
+
+    def test_building_hvac_alert_on_the_natural_floor(self):
+        """Driven as the app drives it: the building alert (BPI < 85, i.e. CO2 above about 886 ppm)
+        stays off with a few people and is on for good once the floor is crowded."""
+        def building_co2(pop, seed, steps=260, warm=80):
+            state = filled(pop, seed=seed)
+            readings = {z["id"]: dict(BASELINE[z["type"]]) for z in ZONES}
+            out = []
+            for i in range(steps):
+                ps.step(state)
+                occ = ps.occupancy(state)
+                rng = np.random.default_rng([abs(state.seed), state.tick])
+                for z in ZONES:
+                    zid, zt = z["id"], z["type"]
+                    readings[zid] = ps.coupled_zone_step(zt, readings[zid], occ[zid], state.caps[zid], rng,
+                                                         BOUNDS[zt], BASELINE[zt])
+                if i >= warm:
+                    out.append(ps.building_aggregate(readings, occ)["co2"])
+            return out
+        hvac = lambda co2: co2 > 900 or APP["calc_bpi"](co2) < 85
+        for seed in (1001, 1002, 1003):
+            for pop in (2, 4, 12, 16):
+                series = building_co2(pop, seed)
+                self.assertFalse(any(hvac(c) for c in series), f"{pop} people, seed {seed}: max {max(series):.0f}")
+            series = building_co2(28, seed)
+            self.assertTrue(all(hvac(c) for c in series), f"28 people, seed {seed}: min {min(series):.0f}")
 
 
 # --------------------------------------------------------------------------
@@ -741,6 +851,69 @@ class TestAdvance(unittest.TestCase):
             now = self.T0 + i * 2.0 + rnd.uniform(-0.08, 0.08)   # timer fires a little early or late
             self.assertEqual(ps.advance(state, now), 1, f"call {i}")
         self.assertEqual(state.tick, 299)
+
+    def test_late_calls_do_not_slow_the_clock(self):
+        """The schedule is anchored: render latency on each call is not added to the step interval."""
+        for seed in range(5):
+            rnd = random.Random(seed)
+            # Calls near the nominal times, each 0 to 400 ms late.
+            state = self._primed()
+            total = 0
+            for i in range(1, 301):
+                ran = ps.advance(state, self.T0 + i * 2.0 + rnd.uniform(0.0, 0.4))
+                self.assertIn(ran, (0, 1, 2))
+                total += ran
+            self.assertLessEqual(abs(total - 300), 1, total)
+            # A timer restarted after every call (the app's case): the next call comes 2 s plus
+            # 0 to 400 ms of latency after the previous one, so there are fewer calls than steps due.
+            state = self._primed()
+            t, total, calls = self.T0, 0, 0
+            while True:
+                t += 2.0 + rnd.uniform(0.0, 0.4)
+                if t > self.T0 + 600.0:
+                    break
+                ran = ps.advance(state, t)
+                self.assertLessEqual(ran, 3)
+                total += ran
+                calls += 1
+            self.assertLess(calls, 290)
+            self.assertLessEqual(abs(total - 300), 1, (total, calls))
+            self.assertEqual(state.tick, total)
+
+    def test_a_timer_a_little_early_still_steps(self):
+        for early in (0.02, 0.05, 0.1, 0.2):
+            state = self._primed()
+            for i in range(1, 40):
+                self.assertEqual(ps.advance(state, self.T0 + i * 2.0 - early), 1, (early, i))
+            self.assertEqual(state.tick, 39)
+            self.assertAlmostEqual(state.last_step_time, self.T0 + 39 * 2.0)
+
+    def test_a_pause_runs_max_steps_then_continues_on_schedule(self):
+        state = self._primed()
+        for i in range(1, 6):
+            self.assertEqual(ps.advance(state, self.T0 + i * 2.0 + 0.3), 1)
+        t = self.T0 + 10.3 + 60.0                                  # a 60 s pause (e.g. a hidden tab)
+        self.assertEqual(ps.advance(state, t), 3)                  # exactly max_steps, backlog dropped
+        self.assertEqual(state.last_step_time, t)                  # anchor restarts at the resume
+        self.assertEqual(ps.advance(state, t), 0)                  # same instant: nothing
+        self.assertEqual(ps.advance(state, t + 0.01), 0)
+        self.assertEqual(ps.advance(state, t + 1.0), 0)            # no burst afterwards
+        total = 0
+        for i in range(1, 51):                                     # then the anchored rate, latency and all
+            ran = ps.advance(state, t + i * 2.0 + 0.3)
+            self.assertEqual(ran, 1, i)
+            total += ran
+        self.assertEqual(total, 50)
+        self.assertEqual(state.tick, 5 + 3 + 50)
+        self.assertAlmostEqual(state.last_step_time, t + 100.0)
+
+    def test_two_calls_at_the_same_instant(self):
+        state = self._primed()
+        for i in range(1, 30):
+            now = self.T0 + i * 2.0 + (0.17 * i) % 0.4
+            self.assertEqual(ps.advance(state, now), 1)
+            self.assertEqual(ps.advance(state, now), 0)
+            self.assertEqual(ps.advance(state, now), 0)
 
     def test_odd_clocks_are_safe(self):
         state = self._primed()

@@ -372,6 +372,22 @@ ALERT_RULE_TEXT = {
     "sbs_risk": "SBS Risk Score ≥ 65",
 }
 
+# Live simulation only. The building CO2 there is a slowly drifting mean over the floor, and with
+# about 21-23 people it hovers around the HVAC flush threshold (BPI < 85 is CO2 above about
+# 886 ppm). Once the flush has fired it therefore stays on until the building CO2 is back below
+# this level, instead of switching off and on again (and logging again) every few seconds.
+SIM_HVAC_RELEASE_CO2 = 870
+SIM_HVAC_RULE_NOTE = f"live sim: holds until CO₂ < {SIM_HVAC_RELEASE_CO2}"
+
+
+def hold_building_hvac(alert_states: dict, was_active: bool, co2: float) -> dict:
+    """Release hysteresis for the HVAC flush, applied on top of evaluate_alerts() while the live
+    simulation is on: an already active flush is kept while CO2 >= SIM_HVAC_RELEASE_CO2.
+    Never turns the flush on by itself (activation is evaluate_alerts' rule, unchanged)."""
+    if was_active and not alert_states["hvac_flush"] and co2 >= SIM_HVAC_RELEASE_CO2:
+        return {**alert_states, "hvac_flush": True}
+    return alert_states
+
 # ==========================================================================
 # UI LAYER
 # ==========================================================================
@@ -1226,6 +1242,7 @@ section[data-testid="stSidebar"] > div { background: transparent !important; }
 
 /* The people layer's own element is empty (its script draws inside the plan): take it out of the flow. */
 .st-key-people_layer { display: none !important; }
+.st-key-hover_keeper { display: none !important; }
 
 /* ---------- Footer ---------- */
 .ace-footer {
@@ -2170,18 +2187,21 @@ def render_terminal_log(indexed_entries: list, *, title: str, new_from: int, emp
     )
 
 
-def render_rules_panel(alert_states: dict, action_log: list) -> None:
+def render_rules_panel(alert_states: dict, action_log: list, notes: dict | None = None) -> None:
+    """`notes` (live simulation only) adds a short line under a rule's condition."""
     fired = {key: sum(1 for e in action_log if e["label"] == meta["label"]) for key, meta in ALERT_META.items()}
     rows = []
     for key, meta in ALERT_META.items():
         active = alert_states[key]
         color = SEVERITY_COLOR[meta["severity"]]
         state = '<span class="ace-dot"></span>ACTIVE' if active else "STANDBY"
+        note = (notes or {}).get(key)
         rows.append(
             f'<div class="ace-rule{"" if active else " off"}" style="--c:{color}">'
             f'<div class="ace-rule-name">{_esc(meta["label"])}</div>'
             f'<div class="ace-rule-state">{state}</div>'
-            f'<div class="ace-rule-cond">{_esc(ALERT_RULE_TEXT[key])}</div>'
+            f'<div class="ace-rule-cond">{_esc(ALERT_RULE_TEXT[key])}'
+            + (f'<br>{_esc(note)}' if note else "") + '</div>'
             f'<div class="ace-rule-fired">FIRED ×{fired[key]}</div></div>'
         )
     with st.container(key="card_rules"):
@@ -2632,6 +2652,78 @@ try:
 except Exception:  # missing files: the simulation still runs, just without figures
     _people_layer = None
 
+# Chart hover keeper (mounted only while the simulation is on). Streamlit gives a plotly chart a new
+# element id whenever its figure changes, so on every simulation tick each chart is replaced by a
+# new DOM node and a hover label under a still cursor vanishes until the mouse moves. This script
+# remembers where the mouse is and, when a chart below it has just been replaced, sends that new
+# chart one mousemove at the same spot, so the label is redrawn for the new data straight away.
+# It changes nothing else: the chart shows exactly what this run sent. Touch input is ignored.
+_HOVER_KEEPER_JS = r"""
+export default function (component) {
+  const host = component.parentElement;
+  let k = window.__aceHoverKeeper;
+  if (!k) {
+    k = window.__aceHoverKeeper = { owners: new Set(), pos: null, raf: 0 };
+    k.onMove = (e) => { k.pos = e.pointerType === "mouse" ? { x: e.clientX, y: e.clientY } : null; };
+    k.onOut = (e) => { if (!e.relatedTarget) k.pos = null; };
+    k.onBlur = () => { k.pos = null; };
+    // A new chart is laid out and filled over a few frames, so the mousemove is repeated each frame
+    // until the label is there, for up to about half a second.
+    k.rehover = () => {
+      k.raf = 0;
+      const p = k.pos;
+      if (!p || ++k.tries > 30) return;
+      const hit = document.elementFromPoint(p.x, p.y);
+      if (!hit || !hit.closest(".stPlotlyChart")) return;
+      const gd = hit.closest(".js-plotly-plot");
+      if (gd && gd.querySelector(".hoverlayer > *")) return;
+      if (gd && hit.classList.contains("nsewdrag")) {
+        hit.dispatchEvent(new MouseEvent("mousemove", { clientX: p.x, clientY: p.y, bubbles: true, cancelable: true, view: window }));
+      }
+      k.raf = requestAnimationFrame(k.rehover);
+    };
+    k.observer = new MutationObserver((records) => {
+      if (!k.pos || k.raf) return;
+      for (const r of records) {
+        for (const n of r.addedNodes) {
+          if (n.nodeType === 1 && (n.classList.contains("nsewdrag") || n.querySelector(".nsewdrag"))) {
+            k.tries = 0;
+            k.raf = requestAnimationFrame(k.rehover);
+            return;
+          }
+        }
+      }
+    });
+    k.observer.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener("pointermove", k.onMove, { capture: true, passive: true });
+    document.addEventListener("mouseout", k.onOut, { capture: true, passive: true });
+    window.addEventListener("blur", k.onBlur);
+    k.uninstall = () => {
+      k.observer.disconnect();
+      if (k.raf) cancelAnimationFrame(k.raf);
+      document.removeEventListener("pointermove", k.onMove, { capture: true });
+      document.removeEventListener("mouseout", k.onOut, { capture: true });
+      window.removeEventListener("blur", k.onBlur);
+      delete window.__aceHoverKeeper;
+    };
+  }
+  k.owners.add(host);
+  return () => {
+    k.owners.delete(host);
+    // Uninstall a moment later, and only if no new instance took over: a layout change above the
+    // keeper remounts it, and that should not forget where the mouse is.
+    setTimeout(() => {
+      for (const h of [...k.owners]) if (!h.isConnected) k.owners.delete(h);
+      if (k.owners.size === 0 && window.__aceHoverKeeper === k) k.uninstall();
+    }, 300);
+  };
+}
+"""
+try:
+    _hover_keeper = st.components.v2.component("ace_hover_keeper", js=_HOVER_KEEPER_JS, isolate_styles=False)
+except Exception:  # the charts work without it; only the hover label is not kept across ticks
+    _hover_keeper = None
+
 
 def _sim_state_ok(obj) -> bool:
     """A usable SimState for this app's zones. Duck-typed on purpose: a reloaded people_sim module
@@ -2932,6 +3024,9 @@ readings = {
 }
 
 current_alert_states = evaluate_alerts(readings, st.session_state.prev_pm25)
+if sim_on:
+    # Live simulation only: release hysteresis for the building HVAC flush (see hold_building_hvac).
+    current_alert_states = hold_building_hvac(current_alert_states, "hvac_flush" in st.session_state.active_alerts, co2)
 
 # Log only newly-activated alerts (edge-triggered) so holding sliders steady
 # doesn't spam duplicate entries every rerun.
@@ -3146,7 +3241,8 @@ else:
             height=420,
         )
     with rules_col:
-        render_rules_panel(current_alert_states, st.session_state.action_log)
+        render_rules_panel(current_alert_states, st.session_state.action_log,
+                           {"hvac_flush": SIM_HVAC_RULE_NOTE} if sim_on else None)
 
 render_footer()
 st.session_state.log_seen = len(st.session_state.action_log)
@@ -3158,7 +3254,19 @@ st.session_state.log_seen = len(st.session_state.action_log)
 # run starts right after the one that declared it; the due check stops such a stray timer from
 # multiplying full reruns.) With the simulation off the fragment is never created.
 if sim_on:
-    @st.fragment(run_every=ps.STEP_SECONDS if sim_on else None)
+    if _hover_keeper is not None:
+        _hover_keeper(key="hover_keeper")
+
+    # The browser restarts the timer each time a run declares it, so a fixed STEP_SECONDS period
+    # would fire STEP_SECONDS after this point of the run, i.e. late by the time the run took, every
+    # step. Instead the period is the time left until the next step is due on the engine's anchored
+    # schedule (ps.advance), so the clock keeps STEP_SECONDS on average.
+    _anchor = getattr(sim, "last_step_time", None)
+    _clock_period = ps.STEP_SECONDS
+    if isinstance(_anchor, (int, float)) and np.isfinite(_anchor):
+        _clock_period = min(ps.STEP_SECONDS, max(0.3, _anchor + ps.STEP_SECONDS - time.time()))
+
+    @st.fragment(run_every=_clock_period if sim_on else None)
     def _sim_clock() -> None:
         ctx = get_script_run_ctx()
         if ctx is None or not ctx.fragment_ids_this_run:
