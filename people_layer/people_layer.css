@@ -1,0 +1,169 @@
+/* ACE people layer (v1). Mounted with isolate_styles=False, so these rules are global.
+   UI chrome (outline, shadow, door marks, cues) uses only the --ace-* palette variables. */
+
+/* ---------- Root: an inert box over the plan's padding box ----------
+   It must NOT create a stacking context (no z-index, transform, opacity, filter, contain):
+   the figures inside take part in the plan's own stacking order, between the room buttons
+   (z-index 8) and a hovered room (z-index 30) with its tooltip. */
+.st-key-bp_plan > .ace-ppl-root {
+  position: absolute; inset: 0; width: auto; height: auto; min-width: 0; min-height: 0; margin: 0; padding: 0;
+  pointer-events: none; font-size: 16px;
+  --ppl-h: 30px; --ppl-w: 19.5px; --ppl-hit-w: 28px; --ppl-hit-h: 30px; --ppl-foot: 2px;
+  --ppl-line: color-mix(in srgb, var(--ace-text) 62%, transparent);
+  --ppl-ground: var(--ace-bp-ink);
+}
+.ace-ppl-root[data-ready="0"] { visibility: hidden; }
+
+/* ---------- Figures ---------- */
+.ace-ppl-fig {
+  position: absolute; left: 0; top: 0; width: var(--ppl-hit-w); height: var(--ppl-hit-h);
+  margin: calc(var(--ppl-foot) - var(--ppl-hit-h)) 0 0 calc(var(--ppl-hit-w) / -2);
+  z-index: var(--z, 14); pointer-events: auto; touch-action: none; cursor: grab;
+  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  opacity: 1; transition: opacity 0.22s ease, translate 0.18s ease; will-change: transform;
+}
+.ace-ppl-fig.is-out { opacity: 0; pointer-events: none; }
+.ace-ppl-fig[data-st="drag"] { z-index: 60; cursor: grabbing; transition: opacity 0.22s ease; }
+body.ace-ppl-dragging, body.ace-ppl-dragging * { cursor: grabbing !important; user-select: none !important; -webkit-user-select: none !important; }
+body.ace-bp-dragging .ace-ppl-fig { pointer-events: none; }
+
+.ace-ppl-svg {
+  position: absolute; left: 50%; bottom: 0; width: var(--ppl-w); height: var(--ppl-h); margin-left: calc(var(--ppl-w) / -2);
+  display: block; overflow: visible; pointer-events: none;
+}
+.ace-ppl-svg .sk { fill: var(--sk); }
+.ace-ppl-svg .hr { fill: var(--hc); }
+.ace-ppl-svg .st { fill: var(--st); }
+.ace-ppl-svg .lg { fill: var(--lg); }
+.ace-ppl-svg .sho { fill: #262B36; }
+.ace-ppl-svg :is(.sk, .hr, .st, .lg, .sho) { stroke: var(--ppl-line); stroke-width: 1.5; stroke-linejoin: round; paint-order: stroke fill; }
+.ace-ppl-svg .ey { fill: #171A22; }
+.ace-ppl-svg .sm { fill: none; stroke: #171A22; stroke-width: 0.8; stroke-linecap: round; opacity: 0.75; }
+.ace-ppl-svg .sh { fill: var(--ppl-ground); opacity: 0.55; transform-origin: 13px 37.3px; transition: transform 0.16s ease, opacity 0.16s ease; }
+.ace-ppl-svg .bk { opacity: 0; transition: opacity 0.12s linear; }
+.ace-ppl-svg .fc { transition: transform 0.14s ease, opacity 0.12s linear; }
+.ace-ppl-svg .bob { transform-origin: 13px 37px; }
+.ace-ppl-svg .la { transform-origin: 10.35px 27.4px; }
+.ace-ppl-svg .lb { transform-origin: 15.65px 27.4px; }
+.ace-ppl-svg .aa { transform-origin: 6px 17.8px; }
+.ace-ppl-svg .ab { transform-origin: 20px 17.8px; }
+.ace-ppl-svg .ey { transform-origin: 13px 10.9px; }
+
+/* facing: the face slides toward the direction of travel; walking away shows the back of the head */
+.ace-ppl-fig[data-dir="r"] .fc { transform: translateX(2.5px); }
+.ace-ppl-fig[data-dir="l"] .fc { transform: translateX(-2.5px); }
+.ace-ppl-fig[data-dir="b"] .fc { opacity: 0; }
+.ace-ppl-fig[data-dir="b"] .bk { opacity: 1; }
+
+/* idle: slow sway and an occasional blink, out of phase per person (--d) */
+.ace-ppl-fig[data-st="idle"] .bob { animation: acePplSway 3.8s ease-in-out var(--d, 0s) infinite alternate; }
+.ace-ppl-fig[data-st="idle"] .ey { animation: acePplBlink 4.6s linear var(--d, 0s) infinite; }
+@keyframes acePplSway { from { transform: rotate(-1.5deg); } to { transform: rotate(1.5deg); } }
+@keyframes acePplBlink { 0%, 93%, 100% { transform: scaleY(1); } 96% { transform: scaleY(0.12); } }
+
+/* walking: --wk is one full stride, set from the walking speed */
+.ace-ppl-fig[data-st="walk"] .bob { animation: acePplBob calc(var(--wk, 0.46s) / 2) ease-in-out infinite; }
+.ace-ppl-fig[data-st="walk"] .la { animation: acePplSwing var(--wk, 0.46s) ease-in-out infinite; }
+.ace-ppl-fig[data-st="walk"] .lb { animation: acePplSwing var(--wk, 0.46s) ease-in-out calc(var(--wk, 0.46s) / -2) infinite; }
+.ace-ppl-fig[data-st="walk"] .aa { animation: acePplArm var(--wk, 0.46s) ease-in-out calc(var(--wk, 0.46s) / -2) infinite; }
+.ace-ppl-fig[data-st="walk"] .ab { animation: acePplArm var(--wk, 0.46s) ease-in-out infinite; }
+.ace-ppl-fig[data-st="walk"]:is([data-dir="f"], [data-dir="b"]) .la { animation-name: acePplStep; }
+.ace-ppl-fig[data-st="walk"]:is([data-dir="f"], [data-dir="b"]) .lb { animation-name: acePplStep; }
+@keyframes acePplSwing { 0%, 100% { transform: rotate(27deg); } 50% { transform: rotate(-27deg); } }
+@keyframes acePplArm { 0%, 100% { transform: rotate(22deg); } 50% { transform: rotate(-22deg); } }
+@keyframes acePplStep { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2.6px); } }
+@keyframes acePplBob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-0.9px); } }
+
+/* picked up: lifted off the floor, arms out, the contact shadow shrinks */
+.ace-ppl-fig[data-st="drag"] .bob { transform: translateY(-4px) scale(1.14) rotate(-4deg); transition: transform 0.14s ease; }
+.ace-ppl-fig[data-st="drag"] .aa { transform: rotate(38deg); }
+.ace-ppl-fig[data-st="drag"] .ab { transform: rotate(-38deg); }
+.ace-ppl-fig[data-st="drag"] .la { transform: rotate(9deg); }
+.ace-ppl-fig[data-st="drag"] .lb { transform: rotate(-9deg); }
+.ace-ppl-fig[data-st="drag"] .sh { transform: scale(0.7); opacity: 0.35; }
+.ace-ppl-fig[data-st="drag"] .ace-ppl-svg { filter: drop-shadow(0 5px 5px color-mix(in srgb, var(--ace-tip-shadow) 55%, transparent)); }
+
+/* refused drop: a short shake once the figure is back; tap: a small hop */
+.ace-ppl-fig.is-shake .ace-ppl-svg { animation: acePplShake 0.4s ease-in-out; }
+.ace-ppl-fig.is-hop .ace-ppl-svg { animation: acePplHop 0.36s ease-out; }
+@keyframes acePplShake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-3px); } 40% { transform: translateX(3px); } 60% { transform: translateX(-2px); } 80% { transform: translateX(2px); } }
+@keyframes acePplHop { 0%, 100% { transform: translateY(0); } 45% { transform: translateY(-5px); } }
+
+/* ---------- Door and entrance marks: an opening in the wall with two jambs ---------- */
+.ace-ppl-door {
+  position: absolute; left: 0; top: 0; z-index: 9; box-sizing: border-box; pointer-events: none;
+  background: var(--ace-bp-canvas); border-radius: var(--ace-r); transition: translate 0.18s ease;
+  border: 0 solid var(--ace-bp-label);
+}
+.ace-ppl-door:is([data-side="b"], [data-side="t"]) { border-left-width: 2px; border-right-width: 2px; }
+.ace-ppl-door:is([data-side="l"], [data-side="r"]) { border-top-width: 2px; border-bottom-width: 2px; }
+.ace-ppl-entr {
+  position: absolute; left: 0; top: 0; z-index: 9; width: 30px; height: 9px; margin-left: -15px; box-sizing: border-box; pointer-events: none;
+  background: var(--ace-bp-canvas); border: 0 solid var(--ace-cyan); border-left-width: 2px; border-right-width: 2px; border-radius: var(--ace-r);
+}
+.ace-ppl-entr span {
+  position: absolute; left: 50%; top: 11px; transform: translateX(-50%); white-space: nowrap;
+  font-family: var(--ace-mono, 'JetBrains Mono', monospace); font-size: 0.5rem; font-weight: 600; letter-spacing: 0.16em; line-height: 1;
+  color: var(--ace-bp-label);
+}
+@container (max-width: 640px) { .ace-ppl-entr span { display: none; } }
+
+/* ---------- Drop cues (shown only while a figure is held) ---------- */
+.ace-ppl-cue {
+  position: absolute; left: 0; top: 0; z-index: 10; box-sizing: border-box; pointer-events: none; border-radius: var(--ace-r);
+  opacity: 0; --k: var(--ace-emerald); border: 1px dashed var(--k); background: color-mix(in srgb, var(--k) 7%, transparent);
+  transition: opacity 0.14s ease, background-color 0.14s ease;
+}
+.ace-ppl-cue[data-s="ok"] { opacity: 0.55; }
+.ace-ppl-cue[data-s="full"] {
+  opacity: 0.6; --k: var(--ace-rose);
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--k) 12%, transparent) 0 5px, transparent 5px 10px);
+}
+.ace-ppl-cue[data-s="own"] { opacity: 0.4; --k: var(--ace-bp-label); background: transparent; }
+.ace-ppl-cue.is-over { opacity: 1; border-style: solid; box-shadow: 0 0 0 1px var(--k), 0 0 16px -2px var(--k); }
+.ace-ppl-cue[data-s="ok"].is-over { background: color-mix(in srgb, var(--k) 16%, transparent); }
+.ace-ppl-cue.is-flash { --k: var(--ace-rose); border-style: solid; animation: acePplFlash 0.62s ease-out; }
+@keyframes acePplFlash {
+  0% { opacity: 1; background: color-mix(in srgb, var(--k) 34%, transparent); box-shadow: 0 0 0 1px var(--k), 0 0 18px -2px var(--k); }
+  100% { opacity: 0; background: color-mix(in srgb, var(--k) 0%, transparent); box-shadow: 0 0 0 1px transparent; }
+}
+
+/* ---------- Stacking with the room hover ----------
+   A hovered room is raised to z-index 30 with an opaque background, and its tooltip pops out over
+   the neighbours. Only the figures (and door mark) of that room go above it, and they lift with it;
+   everybody else stays below 30, so below every tooltip. */
+.st-key-bp_plan:has(.st-key-clk_room_office_1:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="office_1"],
+.st-key-bp_plan:has(.st-key-clk_room_office_2:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="office_2"],
+.st-key-bp_plan:has(.st-key-clk_room_office_3:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="office_3"],
+.st-key-bp_plan:has(.st-key-clk_room_office_4:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="office_4"],
+.st-key-bp_plan:has(.st-key-clk_room_office_5:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="office_5"],
+.st-key-bp_plan:has(.st-key-clk_room_office_6:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="office_6"],
+.st-key-bp_plan:has(.st-key-clk_room_loft:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="loft"],
+.st-key-bp_plan:has(.st-key-clk_room_meeting_room_1:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="meeting_room_1"],
+.st-key-bp_plan:has(.st-key-clk_room_meeting_room_2:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="meeting_room_2"],
+.st-key-bp_plan:has(.st-key-clk_room_meeting_room_3:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="meeting_room_3"],
+.st-key-bp_plan:has(.st-key-clk_room_meeting_room_4:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="meeting_room_4"],
+.st-key-bp_plan:has(.st-key-clk_room_meeting_room_5:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="meeting_room_5"],
+.st-key-bp_plan:has(.st-key-clk_room_meeting_room_6:is(:hover, .ace-ppl-hot)) .ace-ppl-root > [data-room="meeting_room_6"] {
+  z-index: 32; translate: 0 -3px;
+}
+
+/* The pointer on a figure is not on the room, so the room would drop its hover look and tooltip.
+   The script marks that room with .ace-ppl-hot; these mirror app.py's three :hover rules. */
+.st-key-bp_plan [class*="st-key-clk_"].ace-ppl-hot { z-index: 30; }
+[class*="st-key-clk_"].ace-ppl-hot .ace-room {
+  transform: translateY(-3px); border-color: var(--c);
+  box-shadow:
+    inset 0 0 0 1px var(--ace-room-edge),
+    inset 0 0 32px color-mix(in srgb, var(--c) calc(var(--ace-room-tint) * 2), transparent),
+    0 16px 30px -10px var(--ace-room-lift),
+    0 0 22px -2px color-mix(in srgb, var(--c) 55%, transparent);
+}
+[class*="st-key-clk_"].ace-ppl-hot .ace-room .ace-tip { opacity: 1; visibility: visible; transform: translateY(0); }
+
+/* ---------- Reduced motion: no walking (the script fades instead), no sway, no shake ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .ace-ppl-fig, .ace-ppl-fig *, .ace-ppl-cue, .ace-ppl-door { animation: none !important; }
+  .ace-ppl-fig { transition: opacity 0.18s linear; }
+  .ace-ppl-fig[data-st="drag"] .bob { transition: none; }
+}
