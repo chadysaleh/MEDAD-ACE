@@ -135,6 +135,89 @@ class TestTicks(unittest.TestCase):
                          "HVAC Flush / Fresh Air Intake Boost — Cleared")
         self.assertIn("Cleared: CO2 600ppm", html_bodies(at))
 
+    def test_severity_changes_are_logged_once_each_way(self):
+        """CO2 1000 -> 1300 -> 1000 ppm with the flush on: one escalation at the BPI-70 crossing, one
+        de-escalation below the release level, nothing for wiggles; header, banner and log agree."""
+        hvac = "HVAC Flush / Fresh Air Intake Boost"
+        at = new_app()
+        slider = lambda: at.sidebar.slider[0]  # noqa: E731
+
+        def go(co2):
+            fresh(at)
+            slider().set_value(co2).run()
+            self.assertFalse(at.exception, at.exception)
+            body = html_bodies(at)
+            sev = at.session_state["alert_severity"]["hvac_flush"]
+            word = {"critical": "Critical", "elevated": "Warning"}[sev]
+            self.assertIn(f"{word} · HVAC automation", body, co2)
+            self.assertEqual("CRITICAL" in body.split("ace-status-value", 1)[1][:40], sev == "critical", co2)
+            recs = [e for e in at.session_state["action_log"] if e["label"].startswith(hvac)]
+            last = recs[-1]
+            logged = (last["label"].rsplit(" — ", 1)[1].lower() if " De-escalated — " in last["label"]
+                      else last["severity"])
+            self.assertEqual(logged, sev, co2)
+            return recs
+
+        start = len(go(1000))
+        for co2 in list(range(1010, 1301, 10)) + list(range(1290, 1159, -10)):
+            recs = go(co2)
+        for co2 in [1180, 1160] * 4:                      # wiggle across the 1171 ppm crossing
+            recs = go(co2)
+        for co2 in range(1150, 999, -10):
+            recs = go(co2)
+        new = [(e["label"], e["severity"]) for e in recs[start:]]
+        self.assertEqual(new, [(f"{hvac} Escalated — Critical", "critical"),
+                               (f"{hvac} De-escalated — Elevated", "info")])
+        fresh(at)
+        slider().set_value(600).run()                     # cleared: the remembered severity goes too
+        self.assertNotIn("hvac_flush", at.session_state["alert_severity"])
+        self.assertEqual(at.session_state["action_log"][-1]["label"], f"{hvac} — Cleared")
+
+    def test_stale_selector_value_never_undoes_a_room_click(self):
+        """The browser's request can carry the zone selector's value from before the run in which a room
+        click moved the selection (a click a moment later, the clock's timer). The UI echo tells such a
+        value from a real pick: the stale one is ignored, real picks always win."""
+        at = new_app()
+        at.radio(key="nav").set_value("zones").run()
+        fresh(at)
+        at.run()
+        sel = lambda: at.session_state["selected_zone_name"]  # noqa: E731
+        self.assertEqual(sel(), "Office 1")
+        echo_before = at.text_input(key="_ui_echo").value     # the browser has drawn this run
+        at.button(key="clkbtn_room_office_3").click().run()
+        self.assertEqual(sel(), "Office 3")
+        # a request sent before the browser drew the click's run: old selector value, old echo
+        at.selectbox(key="selected_zone_name").set_value("Office 1")
+        at.text_input(key="_ui_echo").set_value(echo_before)
+        at.run()
+        self.assertFalse(at.exception, at.exception)
+        self.assertEqual(sel(), "Office 3")
+        self.assertEqual(at.selectbox(key="selected_zone_name").value, "Office 3")
+        # clicking back to the earlier room before the browser drew the first click's run: the click wins
+        at.button(key="clkbtn_room_office_1").click()
+        at.text_input(key="_ui_echo").set_value(echo_before)
+        at.run()
+        self.assertEqual(sel(), "Office 1")
+        at.button(key="clkbtn_room_office_3").click().run()
+        self.assertEqual(sel(), "Office 3")
+        # a real pick from an up-to-date browser
+        at.selectbox(key="selected_zone_name").set_value("Office 1").run()
+        self.assertEqual(sel(), "Office 1")
+        # a real pick sent while a run was still on its way (value the old run never showed)
+        echo_old = at.text_input(key="_ui_echo").value
+        at.button(key="clkbtn_room_meeting_room_2").click().run()
+        at.selectbox(key="selected_zone_name").set_value("Office 5")
+        at.text_input(key="_ui_echo").set_value(echo_old)
+        at.run()
+        self.assertEqual(sel(), "Office 5")
+        # the echo input is hidden, and corrupted echo state never breaks a run
+        self.assertIn(".st-key-_ui_echo", html_bodies(at))
+        for key, value in (("_ui_run", "x"), ("_ui_shown", [1]), ("_zone_sel", 4), ("_ui_echo", None)):
+            at.session_state[key] = value
+            at.run()
+            self.assertFalse(at.exception, (key, at.exception))
+            self.assertIn(sel(), [z for z in at.selectbox(key="selected_zone_name").options])
+
     def test_driven_zone_follows_sliders_and_records_on_tick(self):
         at = new_app()
         at.radio(key="nav").set_value("zones").run()
@@ -181,7 +264,7 @@ class TestTicks(unittest.TestCase):
 
     def test_corrupted_state_never_breaks_a_run(self):
         bad = {"log_seen": "x", "active_alerts": 5, "_tick_anchor": "bad", "sbs_alert_band": 3,
-               "prev_pm25": None, "action_log": "junk", "tick": -4, "_theme_reran": "yes", "theme": "purple"}
+               "prev_pm25": None, "action_log": "junk", "alert_severity": ["x"], "tick": -4, "_theme_reran": "yes", "theme": "purple"}
         for key, value in bad.items():
             at = new_app()
             at.session_state[key] = value

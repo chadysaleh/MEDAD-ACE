@@ -21,7 +21,8 @@ _NAMES = {
     "SBS_WEIGHTS", "_DUST_RISK_SCORE", "_sbs_factor_contributions", "calc_sbs_risk_score", "SBS_FACTOR_LABELS",
     "sbs_top_contributors", "evaluate_alerts", "ALERT_META", "ALERT_RULE_TEXT", "ALERT_HOLD_NOTE",
     "_alert_still_held", "apply_alert_hysteresis", "SEVERITY_ORDER", "effective_severity", "overall_status",
-    "ALERT_CLEAR_META", "SBS_BAND_ORDER", "alert_log_records", "ACTION_LOG_CAP", "cap_action_log",
+    "ALERT_CLEAR_META", "SBS_BAND_ORDER", "alert_log_records", "_change_record", "_severity_still_held",
+    "alert_severities", "_sev_of", "UI_ECHO_KEEP", "parse_ui_echo", "resolve_stale_widget_value", "ACTION_LOG_CAP", "cap_action_log",
     "sanitize_log_seen", "BASE_TICK_SECONDS", "BASE_TICK_TOLERANCE", "tick_due",
     "_alert_banner_specs", "_floor_text", "_esc", "SEVERITY_TAG", "_terminal_line_html",
 }
@@ -61,13 +62,28 @@ class Machine:
     """The app's per-evaluation loop: evaluate, hysteresis, log records."""
 
     def __init__(self):
-        self.active, self.band, self.log = set(), None, []
+        self.active, self.band, self.log, self.sev = set(), None, [], {}
 
     def step(self, r, prev_pm25=None):
         states = APP["apply_alert_hysteresis"](raw(r, prev_pm25), self.active, r)
-        recs, self.active, self.band = APP["alert_log_records"](states, self.active, r, self.band, NOW)
+        recs, self.active, self.band = APP["alert_log_records"](states, self.active, r, self.band, NOW,
+                                                                prev_severities=self.sev)
+        self.sev = APP["alert_severities"](states, r, self.sev)
         self.log.extend(recs)
         return states, recs
+
+    def status(self, r):
+        return APP["overall_status"](sorted(self.active), r, self.sev)
+
+    def last_severity(self, label_prefix):
+        """The alert severity the log says now: the newest record whose label starts with `label_prefix`
+        gives its severity, except that a de-escalation (logged as info) names the new one."""
+        e = next((e for e in reversed(self.log) if e["label"].startswith(label_prefix)), None)
+        if e is None:
+            return None
+        if " De-escalated — " in e["label"]:
+            return e["label"].rsplit(" — ", 1)[1].lower()
+        return e["severity"]
 
 
 # --------------------------------------------------------------------------- F: thresholds table
@@ -287,6 +303,100 @@ class TestSbsEscalation(unittest.TestCase):
             self.assertIn(f"sev-{e['severity']}", out)
 
 
+
+HVAC = "HVAC Flush / Fresh Air Intake Boost"
+
+
+class TestSeverityChangeRecords(unittest.TestCase):
+    """While an alert stays on, a change of its severity is logged (escalated / de-escalated), with a
+    small release hysteresis (THRESHOLDS['bpi_critical_clear']) so a wiggle across BPI 70 logs once."""
+
+    def changes(self, m):
+        return [e for e in m.log if " Escalated — " in e["label"] or " De-escalated — " in e["label"]]
+
+    def test_release_level_sits_just_below_the_crossing(self):
+        clear = APP["co2_for_bpi"](TH["bpi_critical_clear"])
+        self.assertGreater(TH["bpi_critical_clear"], TH["bpi_critical"])
+        self.assertTrue(10 <= APP["CO2_CRITICAL_EFFECTIVE"] - clear <= 25, clear)   # about 19 ppm
+
+    def test_sweep_1000_1300_1000_logs_one_escalation_and_one_deescalation(self):
+        m = Machine()
+        seq = list(range(1000, 1301)) + list(range(1300, 999, -1))
+        logged_at = []
+        for c in seq:
+            _, recs = m.step(quiet(co2=float(c)))
+            logged_at += [(c, e) for e in recs]
+        self.assertEqual(len(logged_at), 3, [(c, e["label"]) for c, e in logged_at])
+        (c0, act), (c1, up), (c2, down) = logged_at
+        self.assertEqual((c0, act["label"], act["severity"]), (1000, HVAC, "elevated"))
+        self.assertEqual(c1, math.floor(APP["CO2_CRITICAL_EFFECTIVE"]) + 1)          # 1172: first BPI < 70
+        self.assertEqual(up["label"], f"{HVAC} Escalated — Critical")
+        self.assertEqual(up["severity"], "critical")
+        self.assertIn("Severity ELEVATED → CRITICAL", up["command"])
+        self.assertIn("CO2 1172ppm", up["command"])
+        self.assertEqual(c2, math.floor(APP["co2_for_bpi"](TH["bpi_critical_clear"])))  # 1152: BPI >= 71
+        self.assertEqual(down["label"], f"{HVAC} De-escalated — Elevated")
+        self.assertEqual(down["severity"], "info")
+        self.assertIn("Severity CRITICAL → ELEVATED", down["command"])
+        self.assertEqual(m.sev, {"hvac_flush": "elevated"})
+
+    def test_wiggles_around_the_crossing_log_nothing_more(self):
+        m = Machine()
+        m.step(quiet(co2=1000.0))
+        for c in [1165.0, 1178.0] * 20 + [1155.0, 1190.0] * 20:
+            m.step(quiet(co2=c))
+            self.assertEqual(m.status(quiet(co2=c)) == "Critical", m.sev["hvac_flush"] == "critical")
+        self.assertEqual([e["label"] for e in self.changes(m)], [f"{HVAC} Escalated — Critical"])
+        m.step(quiet(co2=1150.0))
+        self.assertEqual([e["label"] for e in self.changes(m)][-1], f"{HVAC} De-escalated — Elevated")
+        self.assertEqual(len(self.changes(m)), 2)
+
+    def test_held_severity_is_what_status_banner_and_log_show(self):
+        m = Machine()
+        m.step(quiet(co2=1000.0))
+        m.step(quiet(co2=1200.0))
+        r = quiet(co2=1160.0)                    # BPI about 70.6: not critical by itself, but held
+        states, recs = m.step(r)
+        self.assertEqual(recs, [])
+        self.assertEqual(APP["effective_severity"]("hvac_flush", r), "elevated")
+        self.assertEqual(m.sev["hvac_flush"], "critical")
+        self.assertEqual(m.status(r), "Critical")
+        self.assertEqual(APP["_alert_banner_specs"](states, r, m.sev)[0]["sev"], "critical")
+        self.assertEqual(m.last_severity(HVAC), "critical")
+
+    def test_clear_forgets_the_severity(self):
+        m = Machine()
+        m.step(quiet(co2=1300.0))                 # straight in at critical: one activation record
+        self.assertEqual([(e["label"], e["severity"]) for e in m.log], [(HVAC, "critical")])
+        _, recs = m.step(quiet(co2=600.0))
+        self.assertEqual([e["label"] for e in recs], [f"{HVAC} — Cleared"])
+        self.assertEqual(m.sev, {})
+        _, recs = m.step(quiet(co2=1000.0))
+        self.assertEqual([(e["label"], e["severity"]) for e in recs], [(HVAC, "elevated")])
+
+    def test_untracked_or_corrupted_previous_severity_logs_nothing(self):
+        r = quiet(co2=1300.0)
+        states = raw(r)
+        for prev in (None, {}, {"hvac_flush": "bogus"}, {"hvac_flush": 3}):
+            recs, _, _ = APP["alert_log_records"](states, {"hvac_flush"}, r, None, NOW, prev_severities=prev)
+            self.assertEqual(recs, [], prev)
+        recs, _, _ = APP["alert_log_records"](states, {"hvac_flush"}, r, None, NOW,
+                                              prev_severities={"hvac_flush": "elevated"})
+        self.assertEqual([e["label"] for e in recs], [f"{HVAC} Escalated — Critical"])
+
+    def test_severities_never_lower_than_effective_and_only_for_active_alerts(self):
+        rng = np.random.default_rng(5)
+        for _ in range(500):
+            r = quiet(co2=float(rng.uniform(400, 2000)), occupancy=float(rng.uniform(0, 150)),
+                      sbs_risk_score=float(rng.uniform(0, 100)))
+            states = raw(r)
+            prev = {k: str(rng.choice(APP["SEVERITY_ORDER"])) for k in APP["ALERT_META"] if rng.random() < 0.5}
+            sev = APP["alert_severities"](states, r, prev)
+            self.assertEqual(set(sev), {k for k, on in states.items() if on})
+            for k, v in sev.items():
+                order = APP["SEVERITY_ORDER"]
+                self.assertGreaterEqual(order.index(v), order.index(APP["effective_severity"](k, r)))
+
 # --------------------------------------------------------------------------- E: severity / status
 
 class TestSeverityAndStatus(unittest.TestCase):
@@ -328,6 +438,35 @@ class TestSeverityAndStatus(unittest.TestCase):
         self.assertEqual(self.status(["hvac_flush"], quiet(co2=1180.0)), "Critical")
         self.assertEqual(APP["level_of"](1180.0, *APP["CO2_TILE_LEVELS"]), "crit")
 
+    def test_co2_sweep_status_banner_and_log_agree_both_ways(self):
+        """CO2 alone 400 -> 2000 -> 400 ppm, evaluated in order like the app: the status, the HVAC banner
+        and the newest HVAC log record always carry the same severity; the CO2 tile agrees too except
+        inside the two release bands on the way down (flush release, critical release)."""
+        m = Machine()
+        flush_band = (TH["co2_flush_clear"], APP["CO2_FLUSH_EFFECTIVE"])
+        crit_band = (APP["co2_for_bpi"](TH["bpi_critical_clear"]), APP["CO2_CRITICAL_EFFECTIVE"])
+        level = {"ok": "Normal", "warn": "Elevated", "crit": "Critical"}
+        for direction, sweep in (("up", range(400, 2001)), ("down", range(2000, 399, -1))):
+            for co2 in sweep:
+                r = quiet(co2=float(co2))
+                states, _ = m.step(r)
+                status = m.status(r)
+                banners = APP["_alert_banner_specs"](states, r, m.sev)
+                log_sev = m.last_severity(HVAC)
+                if states["hvac_flush"]:
+                    self.assertEqual(banners[0]["sev"], status.lower(), (direction, co2))
+                    self.assertEqual(log_sev, status.lower(), (direction, co2))
+                    self.assertEqual(m.sev["hvac_flush"], status.lower())
+                else:
+                    self.assertEqual((status, banners), ("Normal", []), (direction, co2))
+                    self.assertIn(log_sev, (None, "info"), (direction, co2))
+                in_band = direction == "down" and any(lo <= co2 <= hi for lo, hi in (flush_band, crit_band))
+                if not in_band:
+                    self.assertEqual(level[APP["level_of"](co2, *APP["CO2_TILE_LEVELS"])], status, (direction, co2))
+        labels = [e["label"] for e in m.log]
+        self.assertEqual(labels, [HVAC, f"{HVAC} Escalated — Critical", f"{HVAC} De-escalated — Elevated",
+                                  f"{HVAC} — Cleared"])
+
     def test_banners_chips_and_status_never_disagree(self):
         rng = np.random.default_rng(11)
         for _ in range(400):
@@ -354,6 +493,46 @@ class TestSeverityAndStatus(unittest.TestCase):
             for key, e in zip([k for k in APP["ALERT_META"] if states[k]], recs):
                 self.assertEqual(e["severity"], APP["effective_severity"](key, r))
 
+
+
+# --------------------------------------------------------------------------- stale selector values
+
+class TestStaleSelectorValue(unittest.TestCase):
+    """A request the browser sent before it had drawn the run where a room click moved the zone
+    carries the selector's old value; it must not put the selection back."""
+
+    def resolve(self, value, server, echo, last, shown):
+        return APP["resolve_stale_widget_value"](value, server, echo, last, shown)
+
+    def test_stale_value_is_ignored(self):
+        shown = {7: "Office 1", 8: "Office 3"}
+        # browser has drawn run 7 (selector "Office 1"); run 8 (click -> Office 3) is still on its way
+        self.assertEqual(self.resolve("Office 1", "Office 3", 7, 8, shown), "Office 3")
+
+    def test_up_to_date_browser_is_a_real_pick(self):
+        shown = {7: "Office 1", 8: "Office 3"}
+        self.assertEqual(self.resolve("Office 1", "Office 3", 8, 8, shown), "Office 1")
+        # up to date, even where the last drawn run showed that value (a click moved the server since)
+        self.assertEqual(self.resolve("Office 1", "Office 3", 8, 8, {8: "Office 1"}), "Office 1")
+
+    def test_value_not_shown_at_the_echo_is_a_real_pick(self):
+        shown = {7: "Office 1", 8: "Office 3"}
+        self.assertEqual(self.resolve("Office 5", "Office 3", 7, 8, shown), "Office 5")
+
+    def test_unchanged_unknown_or_missing_state_takes_the_value(self):
+        shown = {7: "Office 1"}
+        self.assertEqual(self.resolve("Office 3", "Office 3", 7, 8, shown), "Office 3")
+        self.assertEqual(self.resolve("Office 1", None, 7, 8, shown), "Office 1")
+        self.assertEqual(self.resolve("Office 1", "Office 3", None, 8, shown), "Office 1")
+        self.assertEqual(self.resolve("Office 1", "Office 3", 3, 8, shown), "Office 1", "run 3 forgotten")
+
+    def test_parse_ui_echo(self):
+        p = APP["parse_ui_echo"]
+        self.assertEqual(p("12"), 12)
+        self.assertEqual(p("0"), 0)
+        for bad in (None, "", "-1", "1.5", "x", 12, "9" * 20, ["1"]):
+            self.assertIsNone(p(bad), bad)
+        self.assertGreaterEqual(APP["UI_ECHO_KEEP"], 16)
 
 # --------------------------------------------------------------------------- M: log cap + per-view NEW
 

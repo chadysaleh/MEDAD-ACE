@@ -278,6 +278,7 @@ THRESHOLDS = {
     # HVAC flush: CO2 > co2_flush or BPI < bpi_flush; once on, held until CO2 < co2_flush_clear.
     "co2_flush": 900, "bpi_flush": 85, "co2_flush_clear": 870,
     "bpi_critical": 70,                       # BPI below this makes the flush critical (status Critical)
+    "bpi_critical_clear": 71,                 # once critical, the flush stays critical until BPI >= this (CO2 about 1152)
     # Cleaning ticket: occupancy > occupancy_clean or TVOC > tvoc_clean; held until both are back at/below *_clear.
     "occupancy_clean": 50, "tvoc_clean": 300, "occupancy_clean_clear": 45, "tvoc_clean_clear": 270,
     "tvoc_critical": 600,                     # display only: TVOC tile / chart turns critical
@@ -508,10 +509,42 @@ def effective_severity(key: str, readings: dict) -> str:
     return severity
 
 
-def overall_status(active_keys, readings: dict) -> str:
+def _severity_still_held(key: str, severity: str, r: dict) -> bool:
+    """Whether an active alert keeps a higher severity it already has although effective_severity()
+    now gives a lower one (release hysteresis for severity, like _alert_still_held for the alert:
+    without it a BPI wiggle across 70 would log an escalation and a de-escalation every time)."""
+    if key == "hvac_flush" and severity == "critical":
+        return r["bpi"] < THRESHOLDS["bpi_critical_clear"]
+    return False
+
+
+def alert_severities(states: dict, readings: dict, prev=None) -> dict:
+    """{key: severity} for every active alert: effective_severity(), except that a severity the alert
+    had at the previous evaluation (`prev`) is kept while _severity_still_held(). Raising is
+    immediate. Inactive alerts are left out, so a cleared alert forgets its severity."""
+    prev = prev if isinstance(prev, dict) else {}
+    out = {}
+    for key in ALERT_META:
+        if not states.get(key):
+            continue
+        sev, held = effective_severity(key, readings), prev.get(key)
+        if (held in SEVERITY_ORDER and SEVERITY_ORDER.index(held) > SEVERITY_ORDER.index(sev)
+                and _severity_still_held(key, held, readings)):
+            sev = held
+        out[key] = sev
+    return out
+
+
+def _sev_of(key: str, readings: dict, sev_of) -> str:
+    """The severity shown for an active alert: from `sev_of` (alert_severities) when it has the key."""
+    sev = sev_of.get(key) if isinstance(sev_of, dict) else None
+    return sev if sev in SEVERITY_ORDER else effective_severity(key, readings)
+
+
+def overall_status(active_keys, readings: dict, sev_of=None) -> str:
     """'Critical' if any active alert is critical, 'Elevated' if any is elevated, else 'Normal'
     (info-only alerts, such as the cleaning ticket, leave the building Normal)."""
-    severities = {effective_severity(k, readings) for k in active_keys}
+    severities = {_sev_of(k, readings, sev_of) for k in active_keys}
     if "critical" in severities:
         return "Critical"
     if "elevated" in severities:
@@ -550,37 +583,54 @@ ALERT_CLEAR_META = {
 SBS_BAND_ORDER = tuple(band for band, _, _ in SBS_BAND_RANGES)
 
 
-def alert_log_records(states: dict, was_active_keys, readings: dict, prev_sbs_band, now) -> tuple:
+def _change_record(now, subject: str, order: tuple, before: str, after: str, severity: str, command: str) -> dict:
+    """An "Escalated" / "De-escalated" log record for an active alert whose level (an SBS band, a
+    severity) moved from `before` to `after` along `order`: an escalation is logged at `severity`
+    (the alert's severity now), a de-escalation as info."""
+    up = order.index(after) > order.index(before)
+    return {"timestamp": now, "severity": severity if up else "info",
+            "label": f"{subject} {'Escalated' if up else 'De-escalated'} — {after.title()}", "command": command}
+
+
+def alert_log_records(states: dict, was_active_keys, readings: dict, prev_sbs_band, now,
+                      prev_severities=None) -> tuple:
     """Edge records for one evaluation: (records, active key set, SBS band to remember).
 
-    - an alert switching on logs ALERT_META's record, at its effective severity at that moment;
+    - an alert switching on logs ALERT_META's record, at its severity at that moment;
     - an alert switching off logs its ALERT_CLEAR_META record (info);
     - while the SBS alert stays on, a change of SBS band logs an escalation (at the alert's
-      severity) or a de-escalation (info), so the log always names the current band."""
+      severity) or a de-escalation (info), so the log always names the current band;
+    - with `prev_severities` (alert_severities() of the previous evaluation), while an alert stays
+      on, a change of its severity logs an escalation (at the new severity) or a de-escalation
+      (info), so the log always carries the severity the status and banners show. The severities
+      to remember for the next evaluation are alert_severities(states, readings, prev_severities)."""
     was = set(was_active_keys or ())
+    track = isinstance(prev_severities, dict)
+    sev_now = alert_severities(states, readings, prev_severities if track else None)
     records = []
     for key in ALERT_META:
         on, before = bool(states.get(key)), key in was
         if on and not before:
             meta = ALERT_META[key]
-            records.append({"timestamp": now, "severity": effective_severity(key, readings),
+            records.append({"timestamp": now, "severity": sev_now[key],
                             "label": meta["label"], "command": meta["command"](readings)})
         elif before and not on:
             meta = ALERT_CLEAR_META[key]
             records.append({"timestamp": now, "severity": meta["severity"],
                             "label": meta["label"], "command": meta["command"](readings)})
+        elif on and track and prev_severities.get(key) in SEVERITY_ORDER and prev_severities[key] != sev_now[key]:
+            old, new = prev_severities[key], sev_now[key]
+            records.append(_change_record(
+                now, ALERT_META[key]["label"], SEVERITY_ORDER, old, new, new,
+                f"{ALERT_META[key]['command'](readings)} — Severity {old.upper()} → {new.upper()}"))
     band = sbs_risk_band(readings["sbs_risk_score"]) if states.get("sbs_risk") else None
     if band and "sbs_risk" in was and prev_sbs_band in SBS_BAND_ORDER and band != prev_sbs_band:
-        up = SBS_BAND_ORDER.index(band) > SBS_BAND_ORDER.index(prev_sbs_band)
         drivers = sbs_top_contributors(readings["co2"], readings["tvoc"], readings["pm25"], readings["occupancy"],
                                        readings["dust_risk"], readings["flu_intensity"], readings["sickness_index"])
-        records.append({
-            "timestamp": now,
-            "severity": effective_severity("sbs_risk", readings) if up else "info",
-            "label": f"Sick Building Syndrome Risk {'Escalated' if up else 'De-escalated'} — {band}",
-            "command": (f"Facility Advisory >> SBS Risk Score {readings['sbs_risk_score']:.0f}/100 "
-                        f"({prev_sbs_band} → {band}) — Primary drivers: {', '.join(drivers)}"),
-        })
+        records.append(_change_record(
+            now, "Sick Building Syndrome Risk", SBS_BAND_ORDER, prev_sbs_band, band, sev_now["sbs_risk"],
+            f"Facility Advisory >> SBS Risk Score {readings['sbs_risk_score']:.0f}/100 "
+            f"({prev_sbs_band} → {band}) — Primary drivers: {', '.join(drivers)}"))
     return records, {k for k in ALERT_META if states.get(k)}, band
 
 
@@ -1735,7 +1785,7 @@ section[data-testid="stSidebar"] > div { background: transparent !important; }
 
 /* The people layer's own element is empty (its script draws inside the plan): take it out of the flow. */
 .st-key-people_layer { display: none !important; }
-.st-key-hover_keeper { display: none !important; }
+.st-key-hover_keeper, .st-key-_ui_echo { display: none !important; }
 
 /* ---------- Footer ---------- */
 .ace-footer {
@@ -2199,13 +2249,14 @@ def render_sidebar(logo_b64: str | None, sim_view: dict | None = None, slider_va
 # --------------------------------------------------------------------------
 
 
-def _alert_banner_specs(alert_states: dict, r: dict) -> list:
-    """Banner content for every active warning/critical alert, critical first."""
+def _alert_banner_specs(alert_states: dict, r: dict, sev_of=None) -> list:
+    """Banner content for every active warning/critical alert, critical first. `sev_of`: the
+    alert_severities() of this evaluation (without it, effective_severity())."""
     band = sbs_risk_band(r["sbs_risk_score"])
     word = {"critical": "Critical", "elevated": "Warning", "info": "Notice"}
     specs = []
     if alert_states["pandemic_protocol"]:
-        sev = effective_severity("pandemic_protocol", r)
+        sev = _sev_of("pandemic_protocol", r, sev_of)
         specs.append({
             "sev": sev, "icon": "coronavirus", "kicker": f"{word[sev]} · Building-wide protocol",
             "title": "Pandemic Mitigation Protocol Active",
@@ -2214,7 +2265,7 @@ def _alert_banner_specs(alert_states: dict, r: dict) -> list:
         })
     if alert_states["sbs_risk"]:
         drivers = sbs_top_contributors(r["co2"], r["tvoc"], r["pm25"], r["occupancy"], r["dust_risk"], r["flu_intensity"], r["sickness_index"])
-        sev = effective_severity("sbs_risk", r)
+        sev = _sev_of("sbs_risk", r, sev_of)
         specs.append({
             "sev": sev, "icon": "sick",
             "kicker": f"{word[sev]} · Occupant health",
@@ -2223,7 +2274,7 @@ def _alert_banner_specs(alert_states: dict, r: dict) -> list:
             "meta": f"SBS {_floor_text(r['sbs_risk_score'])}/100",
         })
     if alert_states["hvac_flush"]:
-        sev = effective_severity("hvac_flush", r)
+        sev = _sev_of("hvac_flush", r, sev_of)
         specs.append({
             "sev": sev, "icon": "mode_fan", "kicker": f"{word[sev]} · HVAC automation",
             "title": "HVAC Flush — Fresh-Air Intake Boost Engaged",
@@ -2231,7 +2282,7 @@ def _alert_banner_specs(alert_states: dict, r: dict) -> list:
             "meta": f"CO₂ {r['co2']:.0f} PPM · BPI {_floor_text(r['bpi'])}%",
         })
     if alert_states["hepa_filter"]:
-        sev = effective_severity("hepa_filter", r)
+        sev = _sev_of("hepa_filter", r, sev_of)
         specs.append({
             "sev": sev, "icon": "filter_alt", "kicker": f"{word[sev]} · Filtration",
             "title": "Pre-Emptive HEPA Filter Replacement Required",
@@ -2242,8 +2293,8 @@ def _alert_banner_specs(alert_states: dict, r: dict) -> list:
     return specs
 
 
-def render_alert_banners(alert_states: dict, readings: dict) -> None:
-    specs = _alert_banner_specs(alert_states, readings)
+def render_alert_banners(alert_states: dict, readings: dict, sev_of=None) -> None:
+    specs = _alert_banner_specs(alert_states, readings, sev_of)
     if not specs:
         return
     st.html(
@@ -2262,7 +2313,7 @@ def render_alert_banners(alert_states: dict, readings: dict) -> None:
 
 
 def render_kpi_metrics(history: pd.DataFrame, readings: dict, health_rating: float, risk_status: str,
-                       alert_states: dict, zones_in_alarm: int, events_logged: int) -> None:
+                       alert_states: dict, zones_in_alarm: int, events_logged: int, sev_of=None) -> None:
     """Bento grid: tall overall-risk hero tile + 4 metric tiles with sparklines."""
     cur, prev = history.iloc[-1], history.iloc[-2]
     recent = history.tail(20)
@@ -2270,7 +2321,7 @@ def render_kpi_metrics(history: pd.DataFrame, readings: dict, health_rating: flo
     band = sbs_risk_band(sbs)
 
     active_keys = [k for k, on in alert_states.items() if on]
-    sev_of = {k: effective_severity(k, readings) for k in active_keys}
+    sev_of = {k: _sev_of(k, readings, sev_of) for k in active_keys}
     active_keys.sort(key=lambda k: -SEVERITY_ORDER.index(sev_of[k]))
     if active_keys:
         chips = "".join(
@@ -2570,6 +2621,35 @@ def _select_zone(zone_name: str) -> None:
     and every zone panel already see the new choice."""
     if zone_name in _ZONE_NAMES:
         st.session_state["selected_zone_name"] = zone_name
+        st.session_state["_zone_sel"] = zone_name  # the server's own choice (resolve_stale_widget_value)
+
+
+# Runs whose selector value is remembered for resolve_stale_widget_value() (_ui_shown).
+UI_ECHO_KEEP = 64
+
+
+def parse_ui_echo(value) -> int | None:
+    """The run number the UI echo widget reported (see the end of the script), or None."""
+    return int(value) if isinstance(value, str) and value.isdigit() and len(value) < 12 else None
+
+
+def resolve_stale_widget_value(value, server_value, echo, last_run: int, shown: dict):
+    """The value to keep for a widget the server also sets (the zone selector, set by a room click).
+
+    The browser sends every widget's value with every request, including requests it sends while a run
+    is still on its way to it (a click a moment later, the clock's timer). Such a request carries the
+    selector's value from before that run, and Streamlit would take it as a pick. `echo` is the number
+    of the last run the browser had drawn when it sent the request, `shown[n]` the value the selector
+    showed in run n and `last_run` the newest run's number: a value that differs from `server_value`
+    only because the browser is behind (it equals what run `echo` showed) is stale, and `server_value`
+    stays. With a browser that is up to date, or a value the selector did not show in run `echo` (the
+    user picked it), the value is taken as it is. `server_value` is the value at the end of the last
+    run, or the room just clicked (the click's callback sets both), so a click is never undone."""
+    if server_value is None or value == server_value:
+        return value
+    if echo is not None and echo != last_run and shown.get(echo) == value:
+        return server_value
+    return value
 
 
 def _metric_color(metric: str, values: np.ndarray, zone_threshold: int | None) -> str:
@@ -2730,14 +2810,14 @@ def render_terminal_log(indexed_entries: list, *, title: str, new_from: int, emp
 
 
 def render_rules_panel(alert_states: dict, action_log: list, notes: dict | None = None,
-                       readings: dict | None = None) -> None:
+                       readings: dict | None = None, sev_of=None) -> None:
     """`notes` adds a short line under a rule's condition (its release rule). With `readings` an
     active rule takes its effective severity's colour, like its banner and chip."""
     fired = {key: sum(1 for e in action_log if e["label"] == meta["label"]) for key, meta in ALERT_META.items()}
     rows = []
     for key, meta in ALERT_META.items():
         active = alert_states[key]
-        sev = effective_severity(key, readings) if (active and readings is not None) else meta["severity"]
+        sev = _sev_of(key, readings, sev_of) if (active and readings is not None) else meta["severity"]
         color = SEVERITY_COLOR[sev]
         state = '<span class="ace-dot"></span>ACTIVE' if active else "STANDBY"
         note = (notes or {}).get(key)
@@ -3475,7 +3555,21 @@ _ZONE_NAMES = [zone["name"] for zone in ZONES]
 _ZONE_ID_BY_NAME = {zone["name"]: zone["id"] for zone in ZONES}
 _ZONE_NAME_BY_ID = {zone["id"]: zone["name"] for zone in ZONES}
 _sel = st.session_state.get("selected_zone_name")
-st.session_state["selected_zone_name"] = _sel if _sel in _ZONE_NAMES else _ZONE_NAMES[0]
+_sel = _sel if _sel in _ZONE_NAMES else _ZONE_NAMES[0]
+# Stale selector values (see "UI echo" at the end of the script): a request the browser sent before it
+# had drawn the run in which a room click changed the zone carries the selector's old value; taken as
+# a pick, it would put the selection back on an earlier room. Such a value is ignored.
+_v = st.session_state.get("_ui_run")      # number of the last run that drew the echo widget
+st.session_state["_ui_run"] = _v if type(_v) is int and _v >= 0 else 0
+_v = st.session_state.get("_ui_shown")    # {run number: zone the selector showed in that run}, recent runs
+st.session_state["_ui_shown"] = ({n: z for n, z in _v.items() if type(n) is int and z in _ZONE_NAMES}
+                                 if isinstance(_v, dict) else {})
+_v = st.session_state.get("_zone_sel")    # the selection at the end of the last run
+st.session_state["_zone_sel"] = _v if _v in _ZONE_NAMES else None
+_sel = resolve_stale_widget_value(_sel, st.session_state["_zone_sel"],
+                                  parse_ui_echo(st.session_state.get("_ui_echo")),
+                                  st.session_state["_ui_run"], st.session_state["_ui_shown"])
+st.session_state["selected_zone_name"] = st.session_state["_zone_sel"] = _sel
 st.session_state["drive_with_sidebar"] = bool(st.session_state.get("drive_with_sidebar", False))
 # Same cleanup guard for the live-feed controls, which only exist while the toggle is on
 # (and the manual dust slider, which is hidden while a live reading drives the risk).
@@ -3510,6 +3604,9 @@ _v = st.session_state.get("active_alerts")
 st.session_state["active_alerts"] = {k for k in _v if k in ALERT_META} if isinstance(_v, (set, list, tuple)) else set()
 _v = st.session_state.get("sbs_alert_band")  # SBS band at the last evaluation while the SBS alert was on
 st.session_state["sbs_alert_band"] = _v if _v in SBS_BAND_ORDER else None
+_v = st.session_state.get("alert_severity")  # {active alert: severity} at the last evaluation (log + display)
+st.session_state["alert_severity"] = ({k: s for k, s in _v.items() if k in st.session_state["active_alerts"]
+                                       and s in SEVERITY_ORDER} if isinstance(_v, dict) else {})
 _v = st.session_state.get("action_log")
 _log_ok = isinstance(_v, list)
 _log = [e for e in _v if isinstance(e, dict) and e.get("severity") in SEVERITY_TAG and isinstance(e.get("label"), str)
@@ -3677,8 +3774,14 @@ current_alert_states = apply_alert_hysteresis(raw_alert_states, st.session_state
 
 # Edge-triggered log: activations, clears and SBS band changes, so holding sliders steady never
 # repeats an entry.
+# Severities: an active alert's severity changing is logged too (escalated / de-escalated), and
+# every view shows the severity the log carries (alert_severities: with a small release hysteresis).
+_prev_sev = st.session_state.alert_severity
 _records, st.session_state.active_alerts, st.session_state.sbs_alert_band = alert_log_records(
-    current_alert_states, st.session_state.active_alerts, readings, st.session_state.sbs_alert_band, now)
+    current_alert_states, st.session_state.active_alerts, readings, st.session_state.sbs_alert_band, now,
+    prev_severities=_prev_sev)
+alert_sev = alert_severities(current_alert_states, readings, _prev_sev)
+st.session_state.alert_severity = alert_sev
 st.session_state.action_log.extend(_records)
 st.session_state.action_log, st.session_state.log_seen = cap_action_log(st.session_state.action_log,
                                                                         st.session_state.log_seen)
@@ -3712,7 +3815,7 @@ except Exception:
 # Overall risk status (from the effective severities of the active alerts)
 # --------------------------------------------------------------------------
 
-risk_status = overall_status([k for k, on in current_alert_states.items() if on], readings)
+risk_status = overall_status([k for k, on in current_alert_states.items() if on], readings, alert_sev)
 
 # --------------------------------------------------------------------------
 # Zone simulation — steps on each tick regardless of which view is visible
@@ -3901,13 +4004,13 @@ if view == NAV_ZONES:
         prompt="ace@facilio",
     )
 else:
-    render_alert_banners(current_alert_states, readings)
+    render_alert_banners(current_alert_states, readings, alert_sev)
 
     section_header("Layer 1 · Intelligence", "Building Vitals", _chip("Click a tile to chart it", T["cyan"]) + _chip(f"Updated {tick_time:%H:%M:%S}"))
     render_kpi_metrics(
         st.session_state.history, readings, health_rating, risk_status, current_alert_states,
         zones_in_alarm=sum(1 for m in zone_metrics.values() if m["band"] in ("High", "Severe")),
-        events_logged=len(st.session_state.action_log),
+        events_logged=len(st.session_state.action_log), sev_of=alert_sev,
     )
     _ov_times, _ov_series = overview_metric_series(st.session_state.history)
     _ov_focus = st.session_state.get("metric_focus_overview")
@@ -3936,7 +4039,7 @@ else:
             height=420,
         )
     with rules_col:
-        render_rules_panel(current_alert_states, st.session_state.action_log, ALERT_HOLD_NOTE, readings)
+        render_rules_panel(current_alert_states, st.session_state.action_log, ALERT_HOLD_NOTE, readings, alert_sev)
 
 render_footer()
 st.session_state.log_seen = {**st.session_state.log_seen, view: len(st.session_state.action_log)}
@@ -3949,6 +4052,17 @@ st.session_state.log_seen = {**st.session_state.log_seen, view: len(st.session_s
 # stops such a stray timer from multiplying full reruns.)
 if _hover_keeper is not None:
     _hover_keeper(key="hover_keeper")
+
+# UI echo: a hidden text input the server sets to this run's number as the last element of every full
+# run, so each request the browser sends carries the number of the last run it has fully drawn. With
+# _ui_shown (what the zone selector showed in each run), resolve_stale_widget_value() above can tell a
+# stale selector value from a real pick.
+_ui_n = st.session_state["_ui_run"] + 1
+st.session_state["_ui_run"] = _ui_n
+st.session_state["_ui_shown"] = {**{n: z for n, z in st.session_state["_ui_shown"].items() if n > _ui_n - UI_ECHO_KEEP},
+                                 _ui_n: st.session_state["selected_zone_name"]}
+st.session_state["_ui_echo"] = str(_ui_n)
+st.text_input("UI echo", key="_ui_echo", label_visibility="collapsed")
 
 # The browser restarts the timer each time a run declares it, so a fixed period would fire late by
 # the time the run took, every tick. Instead the period is the time left until the next tick is due
