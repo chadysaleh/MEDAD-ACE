@@ -24,6 +24,7 @@ import html
 import importlib
 import io
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -32,11 +33,13 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from PIL import Image
+from streamlit.runtime.scriptrunner import get_script_run_ctx
 
 # Sibling modules resolve no matter how the script is launched.
 if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).parent))
 import live_feed  # noqa: E402
+import people_sim as ps  # noqa: E402
 
 # A long-running server keeps imported modules in memory; reload the connector whenever
 # its file changes so an edit never leaves the app on a stale copy.
@@ -90,7 +93,7 @@ THEME_PALETTES = {
         "bp_grid_major": "rgba(59,130,246,0.11)", "bp_grid_minor": "rgba(59,130,246,0.045)",
         "bp_ink": "rgba(148,163,184,0.42)", "bp_ink_faint": "rgba(148,163,184,0.14)",
         "bp_label": "rgba(148,163,184,0.6)", "bp_plan_bg": "rgba(11,18,32,0.55)",
-        "room_a": "rgba(17,21,31,0.96)", "room_b": "rgba(12,15,23,0.96)", "room_tint": "15%",
+        "room_a": "rgba(17,21,31,0.96)", "room_b": "rgba(12,15,23,0.96)", "room_tint": "15%", "air_max": "38%",
         "room_edge": "rgba(0,0,0,0.35)", "room_lift": "rgba(0,0,0,0.85)",
         "tip_bg": "#080A0E", "tip_shadow": "rgba(0,0,0,0.9)",
         "btn_a": "#2B3142", "btn_b": "#1E2333", "btn_c": "#171B27", "btn_d": "#121620",
@@ -117,7 +120,7 @@ THEME_PALETTES = {
         "bp_grid_major": "rgba(37,99,235,0.13)", "bp_grid_minor": "rgba(37,99,235,0.05)",
         "bp_ink": "rgba(30,58,138,0.45)", "bp_ink_faint": "rgba(30,58,138,0.15)",
         "bp_label": "rgba(30,58,138,0.6)", "bp_plan_bg": "rgba(255,255,255,0.65)",
-        "room_a": "#FFFFFF", "room_b": "#FAFCFF", "room_tint": "9%",
+        "room_a": "#FFFFFF", "room_b": "#FAFCFF", "room_tint": "9%", "air_max": "28%",
         "room_edge": "rgba(15,23,42,0.03)", "room_lift": "rgba(15,23,42,0.22)",
         "tip_bg": "#FFFFFF", "tip_shadow": "rgba(15,23,42,0.25)",
         "btn_a": "#FFFFFF", "btn_b": "#F5F7FA", "btn_c": "#ECEFF4", "btn_d": "#E4E8EE",
@@ -1147,6 +1150,83 @@ section[data-testid="stSidebar"] > div { background: transparent !important; }
 .ace-sb-links .ok { color: var(--ace-emerald); display: flex; align-items: center; gap: 6px; font-weight: 600; }
 .ace-sb-links .ok i { width: 6px; height: 6px; background: var(--ace-emerald); box-shadow: 0 0 6px var(--ace-emerald); }
 
+/* ---------- Live simulation (every rule below matches nothing while the simulation is off,
+   except the sidebar switch panel) ---------- */
+.st-key-sb_sim {
+  gap: 6px !important; padding: 10px 12px 8px; margin-top: 2px; border-radius: var(--ace-r);
+  border: 1px solid var(--ace-border); box-shadow: var(--ace-shadow);
+  background: linear-gradient(180deg, var(--ace-exp-a), var(--ace-exp-b));
+  transition: border-color 0.2s;
+}
+.st-key-sb_sim:has(.st-key-sim_on input:checked) { border-color: color-mix(in srgb, var(--ace-cyan) 50%, var(--ace-border)); }
+.st-key-sim_on label > div:first-child { background-color: var(--ace-border-hi) !important; }
+.st-key-sim_on label:has(input:checked) > div:first-child { background-color: var(--ace-cyan) !important; }
+.st-key-sim_on label > div:first-child > div { background-color: #FFFFFF !important; box-shadow: 0 1px 3px rgba(0,0,0,0.3); }
+.st-key-sim_on [data-testid="stWidgetLabel"] p { font-weight: 600; color: var(--ace-text) !important; }
+.ace-sim-st {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  font-family: var(--ace-mono); font-size: 0.58rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--ace-text-faint);
+  --c: var(--ace-led-off);
+}
+.ace-sim-st.on { --c: var(--ace-cyan); }
+.ace-sim-st .st { display: flex; align-items: center; gap: 6px; color: var(--c); font-weight: 700; white-space: nowrap; }
+.ace-sim-st .st i { width: 6px; height: 6px; background: var(--c); flex-shrink: 0; }
+.ace-sim-st.on .st i { box-shadow: 0 0 6px var(--c); }
+.ace-sim-st > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ace-sim-st b { color: var(--ace-text); font-weight: 600; }
+.ace-sim-err { margin-top: 6px; font-family: var(--ace-mono); font-size: 0.6rem; color: var(--ace-rose); letter-spacing: 0.06em; overflow-wrap: anywhere; }
+
+/* Read-only Layer 1 readout shown in place of the four sliders while the simulation drives them. */
+.ace-mr { padding: 4px 0 2px; }
+.ace-mirror-note {
+  display: flex; align-items: center; gap: 6px; margin-bottom: 12px; font-family: var(--ace-mono); font-size: 0.58rem; font-weight: 700;
+  letter-spacing: 0.14em; text-transform: uppercase; color: var(--ace-cyan);
+}
+.ace-mirror-note i { width: 6px; height: 6px; background: var(--ace-cyan); box-shadow: 0 0 6px var(--ace-cyan); flex-shrink: 0; }
+.ace-mr-h { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.ace-mr-h span { font-size: 0.78rem; font-weight: 500; color: var(--ace-label); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ace-mr-h .ms { font-size: 17px; color: var(--ace-cyan); margin-right: 6px; vertical-align: -4px; }
+.ace-mr-h b { font-family: var(--ace-mono); font-size: 0.84rem; font-weight: 600; color: var(--ace-cyan-hi); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ace-mr-h b i { font-style: normal; font-size: 0.66rem; font-weight: 500; color: var(--ace-text-faint); margin-left: 4px; }
+.ace-mr-bar { height: 4px; margin-top: 8px; background: var(--ace-bg-inset); border: 1px solid var(--ace-border); border-radius: var(--ace-r); overflow: hidden; }
+.ace-mr-bar i { display: block; height: 100%; background: var(--ace-cyan); opacity: 0.85; transition: width 0.6s ease; }
+.ace-mr-ends { display: flex; justify-content: space-between; margin-top: 3px; font-family: var(--ace-mono); font-size: 0.58rem; color: var(--ace-text-faint); }
+
+/* Population control (zone-control card). Inherits the control-module look from st-key-ctl_*. */
+.st-key-ctl_people { --accent: var(--ace-cyan); padding: 12px; gap: 10px; background: var(--ace-well); box-shadow: none; margin-top: 4px; }
+.st-key-ctl_people .ace-ctl-gauge { margin-top: 10px; }
+.st-key-sim_pop_row { gap: 8px !important; align-items: center; flex-wrap: nowrap !important; }
+.st-key-sim_pop_row > * { min-width: 0; }
+.st-key-sim_pop_minus, .st-key-sim_pop_plus { flex: 0 0 auto; width: auto !important; }
+.st-key-ctl_people .st-key-sim_pop_minus button, .st-key-ctl_people .st-key-sim_pop_plus button {
+  min-height: 38px !important; width: 44px; padding: 0 !important; justify-content: center;
+}
+.st-key-ctl_people .st-key-sim_pop_minus button [data-testid="stIconMaterial"],
+.st-key-ctl_people .st-key-sim_pop_plus button [data-testid="stIconMaterial"] { font-size: 20px; margin: 0; }
+/* The text label stays for screen readers only. */
+.st-key-sim_pop_minus button [data-testid="stMarkdownContainer"], .st-key-sim_pop_plus button [data-testid="stMarkdownContainer"] {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+.st-key-sim_pop_row [data-testid="stElementContainer"]:has(.ace-pop) { flex: 1 1 auto; }
+.ace-pop {
+  height: 38px; display: flex; align-items: center; justify-content: center; gap: 6px; box-sizing: border-box;
+  border: 1px solid var(--ace-border); background: var(--ace-bg-inset); border-radius: var(--ace-r);
+  font-family: var(--ace-mono); white-space: nowrap;
+}
+.ace-pop b { font-size: 1.15rem; font-weight: 600; color: var(--ace-text); font-variant-numeric: tabular-nums; }
+.ace-pop span { font-size: 0.7rem; color: var(--ace-text-faint); letter-spacing: 0.04em; }
+
+/* Air cue: a faint haze whose strength (--air, 0..1) follows the room's CO2. Drawn as a background
+   layer, so it always sits under the room's text. */
+.ace-room.air {
+  background:
+    radial-gradient(140% 100% at 50% 100%, color-mix(in srgb, var(--ace-amber) calc(var(--air, 0) * var(--ace-air-max)), transparent), transparent 78%),
+    linear-gradient(180deg, var(--ace-room-a), var(--ace-room-b));
+}
+
+/* The people layer's own element is empty (its script draws inside the plan): take it out of the flow. */
+.st-key-people_layer { display: none !important; }
+
 /* ---------- Footer ---------- */
 .ace-footer {
   display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 18px; padding-top: 12px;
@@ -1454,17 +1534,81 @@ def live_dust_panel_html(place: str, coords: tuple | None, cond: "live_feed.Dust
     )
 
 
-def render_sidebar(logo_b64: str | None) -> dict:
-    """Layer 1/2 mock inputs grouped into collapsible instrument panels."""
+# Layer 1 slider defaults (the baseline app's values). While the simulation is off the sliders are
+# created with these, or with the positions the user had when the simulation was last switched on.
+L1_SLIDER_DEFAULTS = {"co2": 650, "tvoc": 150, "pm25": 20, "occupancy": 25}
+# (key, icon, label, unit, slider min, slider max) for the read-only readout that replaces the sliders.
+_L1_MIRROR_ROWS = (
+    ("co2", "co2", "CO₂", "ppm", 400, 2000),
+    ("tvoc", "airwave", "TVOC", "µg/m³", 0, 1000),
+    ("pm25", "grain", "PM2.5", "µg/m³", 0, 150),
+    ("occupancy", "groups", "Occupancy", "persons", 0, 150),
+)
+SIM_TOGGLE_HELP = (
+    "Animated people walk between the rooms. Each room's CO₂, TVOC and PM2.5 follow its headcount, and the "
+    "building readings are the occupancy-weighted mean of the rooms, so the Layer 1 sliders become a live, "
+    "read-only readout. Add or remove people and drag them between rooms on the Floor Plan & Zones view. "
+    "Switch off to return to the manual sliders."
+)
+
+
+def sim_status_html(view: dict | None) -> str:
+    """One status line under the simulation switch (plus a visible note if the roster check ever failed)."""
+    if view is None:
+        return '<div class="ace-sim-st"><span class="st"><i></i>OFF</span><span>Sliders drive the building</span></div>'
+    err = ""
+    if view["failures"]:
+        err = f'<div class="ace-sim-err">Roster check failed ×{view["failures"]}: {_esc(view["last_error"])}</div>'
+    return (
+        '<div class="ace-sim-st on"><span class="st"><i></i>LIVE</span>'
+        f'<span>Step <b>#{view["step"]:04d}</b> · <b>{view["occupancy"]}</b> / {view["max"]} people</span></div>{err}'
+    )
+
+
+def sim_mirror_html(view: dict, row: int) -> str:
+    """One read-only Layer 1 readout row (row 0..3) for the slot of the matching slider, while the
+    simulation drives the building. One element per slider slot, so switching replaces each slider
+    in place instead of pushing stale sliders down while the rerun completes."""
+    key, icon, label, unit, lo, hi = _L1_MIRROR_ROWS[row]
+    value = view[key]
+    text = f"{value:.0f}" if key != "occupancy" else str(int(value))
+    pct = min(max((float(value) - lo) / (hi - lo), 0.0), 1.0) * 100
+    note = '<div class="ace-mirror-note"><i></i>Live · driven by the simulation</div>' if row == 0 else ""
+    return (
+        f'<div class="ace-mr{" first" if row == 0 else ""}">{note}'
+        f'<div class="ace-mr-h"><span>{_icon(icon)}{_esc(label)}</span><b>{text}<i>{_esc(unit)}</i></b></div>'
+        f'<div class="ace-mr-bar"><i style="width:{pct:.1f}%"></i></div>'
+        f'<div class="ace-mr-ends"><span>{lo}</span><span>{hi}</span></div></div>'
+    )
+
+
+def render_sidebar(logo_b64: str | None, sim_view: dict | None = None, slider_values: dict | None = None) -> dict:
+    """Layer 1/2 mock inputs grouped into collapsible instrument panels.
+
+    `sim_view` is None while the live simulation is off; then the Layer 1 sliders are exactly the
+    baseline's (created with `slider_values`, the defaults unless restored after a simulation run).
+    While it is on, the four sliders are replaced by a read-only readout of `sim_view`.
+    """
+    sim_on = sim_view is not None
+    p = slider_values or L1_SLIDER_DEFAULTS
     with st.sidebar:
         st.html('<div class="ace-sb-brand"><div class="ace-sb-sub">Simulation Console · PoC</div></div>')
 
+        with st.container(key="sb_sim"):
+            st.toggle(":material/directions_walk: Live simulation", key="sim_on", help=SIM_TOGGLE_HELP)
+            st.html(sim_status_html(sim_view))
+
         with st.expander("Layer 1 · Sensing", expanded=True, icon=":material/sensors:"):
             st.caption("Milesight AM319 / VS133 ToF — mock live telemetry")
-            co2 = st.slider(":material/co2: CO₂ (ppm)", 400, 2000, 650, step=10)
-            tvoc = st.slider(":material/airwave: TVOC (µg/m³)", 0, 1000, 150, step=10)
-            pm25 = st.slider(":material/grain: PM2.5 (µg/m³)", 0, 150, 20, step=1)
-            occupancy = st.slider(":material/groups: Occupancy (persons)", 0, 150, 25, step=1)
+            if sim_on:
+                for row in range(len(_L1_MIRROR_ROWS)):
+                    st.html(sim_mirror_html(sim_view, row))
+                co2, tvoc, pm25, occupancy = sim_view["co2"], sim_view["tvoc"], sim_view["pm25"], sim_view["occupancy"]
+            else:
+                co2 = st.slider(":material/co2: CO₂ (ppm)", 400, 2000, p["co2"], step=10)
+                tvoc = st.slider(":material/airwave: TVOC (µg/m³)", 0, 1000, p["tvoc"], step=10)
+                pm25 = st.slider(":material/grain: PM2.5 (µg/m³)", 0, 150, p["pm25"], step=1)
+                occupancy = st.slider(":material/groups: Occupancy (persons)", 0, 150, p["occupancy"], step=1)
 
         with st.expander("Layer 2 · External Signals", expanded=True, icon=":material/satellite_alt:"):
             st.caption("Regional risk feeds ingested alongside sensor data")
@@ -2074,13 +2218,29 @@ def compute_zone_metrics(zone_readings: dict, dust_risk: str, flu_intensity: flo
     return metrics
 
 
-def _room_html(zone: dict, reading: dict, m: dict, selected: bool) -> str:
+def air_level(zone_type: str, co2: float) -> float:
+    """Air-cue strength 0..1: where the room's CO2 sits between its type's baseline and upper bound."""
+    base = ZONE_TYPE_BASELINE[zone_type]["co2"]
+    hi = ZONE_TYPE_BOUNDS[zone_type]["co2"][1]
+    try:
+        level = (float(co2) - base) / (hi - base)
+    except (TypeError, ValueError):
+        return 0.0
+    return float(min(max(level, 0.0), 1.0)) if np.isfinite(level) else 0.0
+
+
+def _room_html(zone: dict, reading: dict, m: dict, selected: bool, cap: int | None = None, air: float | None = None) -> str:
+    """One blueprint room. `cap` (simulation capacity) and `air` (air-cue strength) are only passed
+    while the live simulation runs; with both None the markup is exactly the baseline's."""
     zid, band = zone["id"], m["band"]
     classes = ["ace-room", _TIP_PLACEMENT.get(zid, "")]
     if band == "Severe":
         classes.append("sev")
     if selected:
         classes.append("sel")
+    if air is not None:
+        classes.append("air")
+    room_cap = cap if cap is not None else ZONE_TYPE_BOUNDS[zone["type"]]["occupancy"][1]
 
     tip = (
         '<div class="ace-tip">'
@@ -2089,7 +2249,7 @@ def _room_html(zone: dict, reading: dict, m: dict, selected: bool) -> str:
         f'<div class="ace-tip-row"><span>CO₂</span><b>{reading["co2"]:.0f} ppm</b></div>'
         f'<div class="ace-tip-row"><span>TVOC</span><b>{reading["tvoc"]:.0f} µg/m³</b></div>'
         f'<div class="ace-tip-row"><span>PM2.5</span><b>{reading["pm25"]:.0f} µg/m³</b></div>'
-        f'<div class="ace-tip-row"><span>Occupancy</span><b>{reading["occupancy"]:.0f} / {ZONE_TYPE_BOUNDS[zone["type"]]["occupancy"][1]}</b></div>'
+        f'<div class="ace-tip-row"><span>Occupancy</span><b>{reading["occupancy"]:.0f} / {room_cap}</b></div>'
         f'<div class="ace-tip-row"><span>BPI</span><b>{_floor_text(m["bpi"])}%</b></div>'
         "</div>"
     )
@@ -2100,7 +2260,7 @@ def _room_html(zone: dict, reading: dict, m: dict, selected: bool) -> str:
         f'<span class="b">{band.upper()}</span></div>'
     )
     if zone["type"] == "loft":
-        cap_max = ZONE_TYPE_BOUNDS["loft"]["occupancy"][1]
+        cap_max = room_cap
         cap_pct = min(max(reading["occupancy"], 0) / cap_max, 1.0) * 100
         tables = '<div class="ace-table"></div>' * 8
         body = (
@@ -2112,8 +2272,9 @@ def _room_html(zone: dict, reading: dict, m: dict, selected: bool) -> str:
     else:
         body, name = meta, _esc(zone["name"])
 
+    air_style = f";--air:{air:.2f}" if air is not None else ""
     return (
-        f'<div class="{" ".join(c for c in classes if c)}" style="--c:{ZONE_STATUS_COLOR[band]}">'
+        f'<div class="{" ".join(c for c in classes if c)}" style="--c:{ZONE_STATUS_COLOR[band]}{air_style}">'
         f'<div><div class="ace-room-top"><span class="ace-room-id">{_zone_code(zone)}</span><span class="ace-room-led"></span></div>'
         f'<div class="ace-room-name">{name}</div></div>{body}{tip}</div>'
     )
@@ -2256,9 +2417,20 @@ def _bp_bar_html(n_alarm: int) -> str:
     )
 
 
-def render_floor_plan(zone_readings: dict, zone_metrics: dict, selected_zone_id: str | None = None) -> None:
+def render_floor_plan(zone_readings: dict, zone_metrics: dict, selected_zone_id: str | None = None,
+                      sim_caps: dict | None = None) -> None:
     """13-zone architectural blueprint on a CSS grid. Each room is a click target that selects
-    the zone, with a hover tooltip of its live telemetry."""
+    the zone, with a hover tooltip of its live telemetry.
+
+    `sim_caps` (zone id -> simulation capacity) is passed only while the live simulation runs: the
+    rooms then compare occupancy with that capacity and carry the CO2 air cue."""
+    def room(z: dict) -> str:
+        reading = zone_readings[z["id"]]
+        if sim_caps is None:
+            return _room_html(z, reading, zone_metrics[z["id"]], z["id"] == selected_zone_id)
+        return _room_html(z, reading, zone_metrics[z["id"]], z["id"] == selected_zone_id,
+                          cap=sim_caps[z["id"]], air=air_level(z["type"], reading["co2"]))
+
     hallway = f'<div class="ace-hall">{_icon("arrow_back")}<span>HALLWAY</span><span class="t">· CORRIDOR C-1</span>{_icon("arrow_forward")}</div>'
     legend = "".join(f'<span style="--c:{ZONE_STATUS_COLOR[b]}"><i></i>{b}</span>' for b in ZONE_STATUS_COLOR)
     n_alarm = sum(1 for m in zone_metrics.values() if m["band"] in ("High", "Severe"))
@@ -2274,7 +2446,7 @@ def render_floor_plan(zone_readings: dict, zone_metrics: dict, selected_zone_id:
                 for z in ZONES:
                     clickable(
                         f"room_{z['id']}",
-                        _room_html(z, zone_readings[z["id"]], zone_metrics[z["id"]], z["id"] == selected_zone_id),
+                        room(z),
                         on_click=_select_zone, args=(z["name"],), label=f"Select {z['name']}",
                     )
                 st.html(hallway)
@@ -2300,13 +2472,17 @@ def build_zone_summary_html(zone_metrics: dict) -> str:
     )
 
 
-def render_zone_kpis(zone: dict, zone_hist: list, metrics: dict) -> None:
-    """Six bento tiles for the selected zone, each with its own sparkline + delta; click one to chart it."""
+def render_zone_kpis(zone: dict, zone_hist: list, metrics: dict, sim_cap: int | None = None) -> None:
+    """Six bento tiles for the selected zone, each with its own sparkline + delta; click one to chart it.
+
+    While the live simulation runs, `sim_cap` is the room's simulation capacity and replaces the
+    cleaning threshold on the occupancy tile."""
     cur = zone_hist[-1]
     prev = zone_hist[-2] if len(zone_hist) > 1 else cur
     recent = zone_hist[-20:]
     series = {k: [h[k] for h in recent] for k in cur}
-    threshold = ZONE_CLEANING_THRESHOLD[zone["type"]]
+    threshold = ZONE_CLEANING_THRESHOLD[zone["type"]] if sim_cap is None else sim_cap
+    occ_unit = f"/ {threshold} thr" if sim_cap is None else f"/ {sim_cap} cap"
     band = metrics["band"]
     focus = st.session_state.get("metric_focus_zone")
     tiles = [
@@ -2322,7 +2498,7 @@ def render_zone_kpis(zone: dict, zone_hist: list, metrics: dict) -> None:
                       accent=_level_color(cur["pm25"], 35, 75), spark_values=series["pm25"], spark_uid="zs-pm25",
                       chart="pm25", active_chart=focus,
                       delta_html=_delta_html(cur["pm25"], prev["pm25"], better="down"))),
-        ("occupancy", "Occupancy", kpi_tile_html(label="Occupancy", icon="groups", value=f"{cur['occupancy']:.0f}", unit=f"/ {threshold} thr",
+        ("occupancy", "Occupancy", kpi_tile_html(label="Occupancy", icon="groups", value=f"{cur['occupancy']:.0f}", unit=occ_unit,
                       accent=T["amber"] if cur["occupancy"] >= threshold else T["cyan"],
                       spark_values=series["occupancy"], spark_uid="zs-occ",
                       chart="occupancy", active_chart=focus,
@@ -2341,14 +2517,15 @@ def render_zone_kpis(zone: dict, zone_hist: list, metrics: dict) -> None:
             clickable(f"tile_zone_{metric}", tile, on_click=_toggle_metric, args=("zone", metric), label=f"Chart {label}")
 
 
-def render_zone_metric_panel(zone: dict, zone_hist: list, times: list) -> None:
+def render_zone_metric_panel(zone: dict, zone_hist: list, times: list, sim_cap: int | None = None) -> None:
     """Chart for the open zone tile (no-op when none is open)."""
     metric = st.session_state.get("metric_focus_zone")
     if metric not in ZONE_METRICS or not zone_hist:
         return
+    threshold = ZONE_CLEANING_THRESHOLD[zone["type"]] if sim_cap is None else sim_cap
     render_metric_panel(
         "zone", metric, times, [h[metric] for h in zone_hist], heading=zone["name"],
-        zone_threshold=ZONE_CLEANING_THRESHOLD[zone["type"]] if metric == "occupancy" else None,
+        zone_threshold=threshold if metric == "occupancy" else None,
     )
 
 
@@ -2368,10 +2545,11 @@ def _control_head_html(icon: str, title: str, sub: str, led_text: str, led_on: b
     )
 
 
-def render_manager_actions(zone: dict, reading: dict) -> None:
-    """Three industrial control modules. Cleaning dispatch is disabled below the occupancy threshold."""
+def render_manager_actions(zone: dict, reading: dict, sim_cap: int | None = None) -> None:
+    """Three industrial control modules. Cleaning dispatch is disabled below the occupancy threshold
+    (while the live simulation runs: until the room is full, i.e. at its simulation capacity `sim_cap`)."""
     zone_name = zone["name"]
-    threshold = ZONE_CLEANING_THRESHOLD[zone["type"]]
+    threshold = ZONE_CLEANING_THRESHOLD[zone["type"]] if sim_cap is None else sim_cap
     occ = reading["occupancy"]
     armed = occ >= threshold
     c1, c2, c3 = st.columns(3)
@@ -2421,12 +2599,150 @@ def render_manager_actions(zone: dict, reading: dict) -> None:
         st.button(
             "Dispatch Cleaners", key="btn_dispatch_cleaners", icon=":material/cleaning_services:", width="stretch",
             disabled=not armed,
-            help=None if armed else f"Unlocks at occupancy ≥ {threshold} (currently {occ:.0f}).",
+            help=None if armed else (
+                f"Unlocks at occupancy ≥ {threshold} (currently {occ:.0f})." if sim_cap is None
+                else f"Unlocks when the room is full: occupancy ≥ {threshold} (currently {occ:.0f})."
+            ),
             on_click=_log_manager_action,
             args=("critical", f"Cleaning Dispatch — {zone_name}",
                   f"Facilio >> New Ticket: Wipe Tables & Vacuum — {zone_name} (Trigger: Occupancy {occ:.0f} >= {threshold})",
                   zone_name),
         )
+
+
+# --------------------------------------------------------------------------
+# Live simulation: people roster (Python owns it), browser people layer, clock
+# --------------------------------------------------------------------------
+
+SIM_KEY = "people_sim"        # the session's one SimState
+SIM_SEED = 20261116           # fixed: the same session actions always give the same roster
+_SIM_ZONE_IDS = [zone["id"] for zone in ZONES]
+
+# Registered once per script run at module level (re-registering an identical definition is
+# silent). Registration is server-side only; nothing reaches the browser until it is mounted,
+# which happens only on the Zones view while the simulation is on.
+_PPL_DIR = Path(__file__).parent / "people_layer"
+try:
+    _people_layer = st.components.v2.component(
+        "ace_people",
+        js=(_PPL_DIR / "people_layer.js").read_text(encoding="utf-8"),
+        css=(_PPL_DIR / "people_layer.css").read_text(encoding="utf-8"),
+        isolate_styles=False,
+    )
+except Exception:  # missing files: the simulation still runs, just without figures
+    _people_layer = None
+
+
+def _sim_state_ok(obj) -> bool:
+    """A usable SimState for this app's zones. Duck-typed on purpose: a reloaded people_sim module
+    would make isinstance() fail for a perfectly good roster."""
+    if type(obj).__name__ != "SimState":
+        return False
+    try:
+        if list(obj.zone_ids) != _SIM_ZONE_IDS:
+            return False
+        ps.check_invariant(obj)
+    except Exception:
+        return False
+    return True
+
+
+def get_sim():
+    """The session's roster, created empty (population 0) the first time it is needed."""
+    sim = st.session_state.get(SIM_KEY)
+    if not _sim_state_ok(sim):
+        sim = ps.new_state(ZONES, seed=SIM_SEED)
+        st.session_state[SIM_KEY] = sim
+    return sim
+
+
+def _sim_callback_target():
+    """The roster, but only while the simulation is on (callbacks from a stale page do nothing)."""
+    if not st.session_state.get("sim_on"):
+        return None
+    sim = st.session_state.get(SIM_KEY)
+    return sim if _sim_state_ok(sim) else None
+
+
+def _sim_add_person() -> None:
+    """on_click for +: runs before the script body, so every panel already sees the new person."""
+    sim = _sim_callback_target()
+    if sim is not None:
+        try:
+            ps.add_person(sim)        # False at the maximum: nothing happens
+        except Exception:
+            pass
+
+
+def _sim_remove_person() -> None:
+    sim = _sim_callback_target()
+    if sim is not None:
+        try:
+            ps.remove_person(sim)     # False at 0
+        except Exception:
+            pass
+
+
+def _on_people_event() -> None:
+    """on_event_change for the people layer: one drag-and-drop. Never raises.
+
+    ps.apply_event validates the event and drops a repeated (cid, seq), so the callback firing
+    twice for one event is harmless. The outcome is kept for troubleshooting."""
+    try:
+        sim = _sim_callback_target()
+        value = st.session_state.get("people_layer")
+        event = value.get("event") if hasattr(value, "get") else None
+        if sim is None or event is None:
+            return
+        ok, reason = ps.apply_event(sim, event)
+        log = st.session_state.get("sim_event_log")
+        log = log if isinstance(log, list) else []
+        summary = {k: (event.get(k), type(event.get(k)).__name__) for k in ("id", "to", "seq")} if hasattr(event, "get") else {}
+        st.session_state["sim_event_log"] = (log + [{"ok": ok, "reason": reason, "event": summary}])[-20:]
+    except Exception:
+        pass
+
+
+def sim_check(sim, building_occupancy) -> str | None:
+    """The run's roster invariant (contract section 2, rule 6, plus the building figure).
+    Returns None when it holds, else the reason. Never raises."""
+    try:
+        ps.check_invariant(sim)
+        occ = ps.occupancy(sim)
+        rooms, corridor, pop = sum(occ.values()), ps.corridor_count(sim), ps.population(sim)
+        if set(occ) != set(_SIM_ZONE_IDS):
+            return "occupancy does not list the 13 zones"
+        if rooms + corridor != pop:
+            return f"{rooms} in rooms + {corridor} in corridor != population {pop}"
+        if building_occupancy != pop:
+            return f"building occupancy {building_occupancy} != population {pop}"
+        where = [p.zone for p in sim.people.values()]
+        if any(z != ps.CORRIDOR and z not in occ for z in where):
+            return "a person is in an unknown place"
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def render_population_control(sim) -> None:
+    """− n / 33 + headcount control, plus where everybody is (rooms + walking = population)."""
+    pop, top = ps.population(sim), ps.max_population(sim)
+    walking = ps.corridor_count(sim)
+    in_rooms = pop - walking
+    with st.container(key="ctl_people"):
+        st.html(
+            _control_head_html("groups", "People on the floor", "Add, remove or drag figures",
+                               "LIVE", True, T["cyan"])
+            + f'<div class="ace-ctl-gauge"><span>IN ROOMS <b>{in_rooms}</b> · WALKING <b>{walking}</b></span>'
+            f'<span>{(pop / top * 100) if top else 0:.0f}% FULL</span></div>'
+            f'<div class="ace-ctl-bar"><i style="width:{(pop / top * 100) if top else 0:.0f}%"></i></div>'
+        )
+        with st.container(key="sim_pop_row", horizontal=True, vertical_alignment="center"):
+            st.button("Remove a person", key="sim_pop_minus", icon=":material/remove:", disabled=pop <= 0,
+                      on_click=_sim_remove_person)
+            st.html(f'<div class="ace-pop" aria-live="polite"><b>{pop}</b><span>/ {top} people</span></div>')
+            st.button("Add a person", key="sim_pop_plus", icon=":material/add:", disabled=pop >= top,
+                      on_click=_sim_add_person)
 
 
 def render_footer() -> None:
@@ -2509,15 +2825,88 @@ if "zone_history" not in st.session_state:
 if "log_seen" not in st.session_state:
     st.session_state.log_seen = 0  # action_log length at the end of the previous run
 
+# Live simulation switch. Its toggle is in the sidebar (rendered on every run); the value is
+# validated and re-assigned like the other keys. Everything simulation-related below is gated
+# on it, so with it off the run is the baseline app's.
+st.session_state["sim_on"] = bool(st.session_state.get("sim_on", False))
+sim_on = st.session_state["sim_on"]
+_sim_was_on = bool(st.session_state.get("_sim_was_on", False))
+if sim_on and not _sim_was_on:
+    # Switched on: remember the user's manual Layer 1 slider positions (the sliders are not rendered
+    # while on, so Streamlit drops their state) and park the "drive" toggle, which has no effect while on.
+    _last = st.session_state.get("_sim_l1_last")
+    st.session_state["_sim_l1_param"] = dict(_last) if isinstance(_last, dict) else dict(L1_SLIDER_DEFAULTS)
+    st.session_state["_sim_drive_saved"] = st.session_state["drive_with_sidebar"]
+elif not sim_on and _sim_was_on:
+    st.session_state["drive_with_sidebar"] = bool(st.session_state.pop("_sim_drive_saved", False))
+if sim_on:
+    st.session_state["drive_with_sidebar"] = False
+st.session_state["_sim_was_on"] = sim_on
+_v = st.session_state.get("_sim_l1_param")
+if _v is not None and not (isinstance(_v, dict) and all(
+        type(_v.get(k)) is int and lo <= _v[k] <= hi for k, _, _, _, lo, hi in _L1_MIRROR_ROWS)):
+    st.session_state.pop("_sim_l1_param", None)
+if SIM_KEY in st.session_state and not _sim_state_ok(st.session_state[SIM_KEY]):
+    del st.session_state[SIM_KEY]  # a corrupted roster is replaced by a fresh, empty one when next needed
+for _k in ("sim_invariant_failures",):
+    _v = st.session_state.get(_k, 0)
+    st.session_state[_k] = _v if type(_v) is int and _v >= 0 else 0
+
+
+def _sim_note_failure(message: str) -> None:
+    """Record a failed roster check visibly (sidebar status line) and keep rendering."""
+    st.session_state["sim_invariant_failures"] += 1
+    st.session_state["sim_invariant_last"] = message
+
+
 logo_b64 = (
     load_logo_b64(str(LOGO_PATH), LOGO_PATH.stat().st_mtime, THEME_MODE == "dark") if LOGO_PATH.exists() else None
 )
 
 # --------------------------------------------------------------------------
+# Live simulation step (only while on): wall-clock sim steps, zone air coupled to headcount
+# --------------------------------------------------------------------------
+# Add / remove / drop were already applied by their callbacks before this point.
+
+sim = None
+sim_view = None
+if sim_on:
+    sim = get_sim()
+    if not _sim_was_on:
+        sim.last_step_time = None  # restart the clock: the first advance() only starts it
+    zr = st.session_state.zone_readings
+    try:
+        n_steps = ps.advance(sim, time.time())  # 0..3 steps, by wall time; widget reruns run 0
+    except Exception as exc:  # an engine fault must not take the page down
+        n_steps = 0
+        _sim_note_failure(f"advance: {type(exc).__name__}: {exc}")
+    occ = ps.occupancy(sim)
+    for k in range(n_steps):
+        rng = np.random.default_rng([abs(sim.seed), sim.tick - (n_steps - 1 - k)])
+        for z in ZONES:
+            zr[z["id"]] = ps.coupled_zone_step(z["type"], zr[z["id"]], occ[z["id"]], sim.caps[z["id"]], rng,
+                                               ZONE_TYPE_BOUNDS[z["type"]], ZONE_TYPE_BASELINE[z["type"]])
+    for zid in zr:
+        zr[zid]["occupancy"] = float(occ[zid])  # always, also when no step ran (add/remove/drop)
+    agg = ps.building_aggregate(zr, occ)
+    sim_population = ps.population(sim)
+    _err = sim_check(sim, sim_population)
+    if _err:
+        _sim_note_failure(_err)
+    sim_view = {
+        "co2": agg["co2"], "tvoc": agg["tvoc"], "pm25": agg["pm25"], "occupancy": sim_population,
+        "step": sim.tick, "max": ps.max_population(sim),
+        "failures": st.session_state["sim_invariant_failures"],
+        "last_error": st.session_state.get("sim_invariant_last", ""),
+    }
+
+# --------------------------------------------------------------------------
 # Sidebar — Layer 1/2 mock inputs
 # --------------------------------------------------------------------------
 
-inputs = render_sidebar(logo_b64)
+inputs = render_sidebar(logo_b64, sim_view, st.session_state.get("_sim_l1_param"))
+if not sim_on:
+    st.session_state["_sim_l1_last"] = {k: inputs[k] for k in L1_SLIDER_DEFAULTS}
 co2, tvoc, pm25, occupancy = inputs["co2"], inputs["tvoc"], inputs["pm25"], inputs["occupancy"]
 dust_risk, flu_intensity, sickness_index = inputs["dust_risk"], inputs["flu_intensity"], inputs["sickness_index"]
 dust_live = inputs["dust_live"]
@@ -2603,20 +2992,29 @@ drive_with_sidebar = st.session_state["drive_with_sidebar"]
 
 # Update every zone's readings for this rerun: the selected+driven zone takes
 # the live sidebar values directly, everything else drifts on its own.
-_zone_rng = np.random.default_rng(st.session_state.tick)
-for zone in ZONES:
-    zid = zone["id"]
-    if drive_with_sidebar and zid == selected_zone["id"]:
-        st.session_state.zone_readings[zid] = {
-            "co2": co2,
-            "tvoc": tvoc,
-            "pm25": pm25,
-            "occupancy": occupancy,
-        }
-    else:
-        st.session_state.zone_readings[zid] = simulate_zone_step(
-            zone["type"], st.session_state.zone_readings[zid], _zone_rng
-        )
+# (While the live simulation is on, the zones were already stepped by it above.)
+if not sim_on:
+    _zone_rng = np.random.default_rng(st.session_state.tick)
+    for zone in ZONES:
+        zid = zone["id"]
+        if drive_with_sidebar and zid == selected_zone["id"]:
+            st.session_state.zone_readings[zid] = {
+                "co2": co2,
+                "tvoc": tvoc,
+                "pm25": pm25,
+                "occupancy": occupancy,
+            }
+        else:
+            st.session_state.zone_readings[zid] = simulate_zone_step(
+                zone["type"], st.session_state.zone_readings[zid], _zone_rng
+            )
+else:
+    # One source of truth: the building headcount is the roster, and every zone's is its count.
+    _occ = ps.occupancy(sim)
+    if readings["occupancy"] != ps.population(sim) or any(
+        st.session_state.zone_readings[zid]["occupancy"] != _occ[zid] for zid in _SIM_ZONE_IDS
+    ):
+        _sim_note_failure("building or zone occupancy differs from the roster")
 
 zone_metrics = compute_zone_metrics(st.session_state.zone_readings, dust_risk, flu_intensity, sickness_index)
 
@@ -2655,8 +3053,14 @@ if view == NAV_ZONES:
 
     with st.container(key="zone_layout"):
         plan_col, panel_col = st.columns([2.6, 1], gap="medium")
+    sel_cap = sim.caps[selected_zone["id"]] if sim_on else None
     with plan_col:
-        render_floor_plan(st.session_state.zone_readings, zone_metrics, selected_zone["id"])
+        render_floor_plan(st.session_state.zone_readings, zone_metrics, selected_zone["id"],
+                          sim_caps=sim.caps if sim_on else None)
+        if sim_on and _people_layer is not None:
+            # Outside bp_plan on purpose (everything inside the plan is a grid item): the layer's
+            # script finds .st-key-bp_plan itself and appends its one root node there.
+            _people_layer(data=ps.to_client(sim), key="people_layer", on_event_change=_on_people_event)
     with panel_col:
         with st.container(key="card_zone_ctl"):
             st.html('<div class="ace-card-kicker">Zone control</div><div class="ace-card-big">Focus a zone</div>')
@@ -2664,25 +3068,36 @@ if view == NAV_ZONES:
             st.toggle(
                 "Drive with sidebar Layer 1 sliders",
                 key="drive_with_sidebar",
+                disabled=sim_on,
                 help="When on, this zone's readings are taken directly from the CO2/TVOC/PM2.5/Occupancy "
-                "sliders in the sidebar instead of auto-simulating, so you can script a scenario for one room.",
+                "sliders in the sidebar instead of auto-simulating, so you can script a scenario for one room."
+                if not sim_on else
+                "Unavailable during the live simulation: every room's readings follow the people in it. "
+                "Switch the simulation off in the sidebar to drive a zone with the sliders again.",
             )
+            if sim_on:
+                render_population_control(sim)
             st.html(build_zone_summary_html(zone_metrics))
 
     sel_metrics = zone_metrics[selected_zone["id"]]
+    if sim_on:
+        _mode_chip = _chip("Live simulation", T["cyan"])
+    else:
+        _mode_chip = _chip("Sidebar-driven" if drive_with_sidebar else "Auto-simulated", T["cyan"] if drive_with_sidebar else None)
     section_header(
         f"Zone telemetry · {_zone_code(selected_zone)}",
         selected_zone["name"],
         _chip(selected_zone["type"].replace("_", " "))
         + _chip(f"SBS {sel_metrics['band']} · {_floor_text(sel_metrics['score'])}", ZONE_STATUS_COLOR[sel_metrics["band"]])
-        + _chip("Sidebar-driven" if drive_with_sidebar else "Auto-simulated", T["cyan"] if drive_with_sidebar else None)
+        + _mode_chip
         + _chip("Click a tile to chart it", T["cyan"]),
     )
-    render_zone_kpis(selected_zone, st.session_state.zone_history[selected_zone["id"]], sel_metrics)
-    render_zone_metric_panel(selected_zone, st.session_state.zone_history[selected_zone["id"]], st.session_state.zone_history_t)
+    render_zone_kpis(selected_zone, st.session_state.zone_history[selected_zone["id"]], sel_metrics, sim_cap=sel_cap)
+    render_zone_metric_panel(selected_zone, st.session_state.zone_history[selected_zone["id"]], st.session_state.zone_history_t,
+                             sim_cap=sel_cap)
 
     section_header("Layer 2 · Integration / Middleware", "Manager Actions", _chip("Facilio CMMS"))
-    render_manager_actions(selected_zone, st.session_state.zone_readings[selected_zone["id"]])
+    render_manager_actions(selected_zone, st.session_state.zone_readings[selected_zone["id"]], sim_cap=sel_cap)
 
     zone_entries = [(i, e) for i, e in enumerate(st.session_state.action_log) if e.get("zone") == selected_zone["name"]]
     section_header("Audit trail", f"Recent Actions — {selected_zone['name']}")
@@ -2735,3 +3150,23 @@ else:
 
 render_footer()
 st.session_state.log_seen = len(st.session_state.action_log)
+
+# Simulation clock: only while on, a fragment timer that turns into one full-app rerun every
+# STEP_SECONDS (each rerun advances the roster by wall time). The body does nothing on the
+# invocation inside a normal run; it reruns the app only on its own timer-driven runs, and only
+# when a sim step is due. (Streamlit 1.58's frontend can leak an auto-rerun interval when a new
+# run starts right after the one that declared it; the due check stops such a stray timer from
+# multiplying full reruns.) With the simulation off the fragment is never created.
+if sim_on:
+    @st.fragment(run_every=ps.STEP_SECONDS if sim_on else None)
+    def _sim_clock() -> None:
+        ctx = get_script_run_ctx()
+        if ctx is None or not ctx.fragment_ids_this_run:
+            return  # the invocation inside a normal run
+        roster = st.session_state.get(SIM_KEY)
+        last = getattr(roster, "last_step_time", None)
+        if (not st.session_state.get("sim_on") or not isinstance(last, (int, float))
+                or time.time() - last + ps.STEP_TOLERANCE >= ps.STEP_SECONDS):
+            st.rerun()  # timer-driven and a step is due: one full-app rerun
+
+    _sim_clock()
