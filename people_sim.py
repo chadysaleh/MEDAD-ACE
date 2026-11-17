@@ -226,7 +226,20 @@ def _eta_from(place: Optional[str], zone: str) -> int:
         src = _ZONE_XY.get(place)
         if src is None:
             return 2
-    return _walk_steps(src, dest)
+    steps = _walk_steps(src, dest)
+    key = frozenset((CORRIDOR if place == CORRIDOR else ("entrance" if place is None else place), zone))
+    return max(steps, _ETA_MIN.get(key, 1))
+
+
+# Real walking routes are longer than the grid distance for a few pairs (they detour around the
+# loft or run the full width of the plan). The people layer measured these routes: at a normal
+# plan width the pairs below need more time than their grid distance allows.
+_ETA_MIN = {
+    **{frozenset((o, m)): 2 for o in ("office_1", "office_2") for m in ("meeting_room_1", "meeting_room_2", "meeting_room_3")},
+    frozenset(("office_2", "office_6")): 3,
+    frozenset((CORRIDOR, "office_2")): 3,
+    frozenset(("entrance", "meeting_room_5")): 2,
+}
 
 
 def _counts(state: SimState) -> tuple:
