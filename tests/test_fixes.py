@@ -14,7 +14,8 @@ if str(ROOT) not in sys.path:
 from live_feed import LiveFeedError, parse_coordinates  # noqa: E402
 
 _NAMES = {"ZONES", "ZONE_TYPE_BOUNDS", "SBS_WEIGHTS", "_DUST_RISK_SCORE", "calc_sbs_risk_score",
-          "_sbs_factor_contributions", "sbs_risk_band", "compute_zone_metrics", "calc_bpi"}
+          "_sbs_factor_contributions", "sbs_risk_band", "compute_zone_metrics", "calc_bpi",
+          "THRESHOLDS", "SBS_BAND_RANGES"}
 
 
 def _app():

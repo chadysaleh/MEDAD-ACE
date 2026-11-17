@@ -1,6 +1,8 @@
-"""Tests for the live-simulation HVAC release hysteresis in app.py (hold_building_hvac).
+"""Tests for the HVAC flush release hysteresis in app.py (apply_alert_hysteresis).
 
-app.py is never imported; the pieces are lifted out of it with ``ast`` like test_people_sim does.
+It used to be live-simulation only (hold_building_hvac); it now applies in both modes, with the same
+870 ppm release level. app.py is never imported; the pieces are lifted out of it with ``ast`` like
+test_people_sim does.
 """
 
 import ast
@@ -10,8 +12,8 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-_NAMES = {"calc_bpi", "evaluate_alerts", "SIM_HVAC_RELEASE_CO2", "SIM_HVAC_RULE_NOTE", "hold_building_hvac",
-          "ALERT_RULE_TEXT"}
+_NAMES = {"calc_bpi", "evaluate_alerts", "THRESHOLDS", "ALERT_HOLD_NOTE", "_alert_still_held",
+          "apply_alert_hysteresis", "ALERT_RULE_TEXT"}
 
 
 def _load() -> dict:
@@ -26,23 +28,29 @@ def _load() -> dict:
 
 
 APP = _load()
-hold = APP["hold_building_hvac"]
-RELEASE = APP["SIM_HVAC_RELEASE_CO2"]
+RELEASE = APP["THRESHOLDS"]["co2_flush_clear"]
+
+
+def readings(co2):
+    return {"co2": co2, "tvoc": 100.0, "pm25": 10.0, "occupancy": 10, "bpi": APP["calc_bpi"](co2),
+            "dust_risk": "Low", "flu_intensity": 3, "sickness_index": 3, "sbs_risk_score": 10.0}
 
 
 def raw(co2):
-    readings = {"co2": co2, "tvoc": 100.0, "pm25": 10.0, "occupancy": 10, "bpi": APP["calc_bpi"](co2),
-                "dust_risk": "Low", "flu_intensity": 3, "sickness_index": 3, "sbs_risk_score": 10.0}
-    return APP["evaluate_alerts"](readings, 10.0)
+    return APP["evaluate_alerts"](readings(co2), 10.0)
 
 
-class TestHoldBuildingHvac(unittest.TestCase):
+def hold(states, was_active, co2):
+    return APP["apply_alert_hysteresis"](states, {"hvac_flush"} if was_active else set(), readings(co2))
+
+
+class TestHvacHysteresis(unittest.TestCase):
     def test_release_level_sits_below_the_activation_level(self):
         self.assertEqual(RELEASE, 870)
         self.assertGreater(APP["calc_bpi"](RELEASE), 85.0)          # 870 ppm is not an alert by itself
         self.assertFalse(raw(RELEASE)["hvac_flush"])
         self.assertTrue(raw(886.0)["hvac_flush"])                   # BPI < 85 starts at about 885.7 ppm
-        self.assertIn(str(RELEASE), APP["SIM_HVAC_RULE_NOTE"])
+        self.assertIn(str(RELEASE), APP["ALERT_HOLD_NOTE"]["hvac_flush"])
         self.assertEqual(APP["ALERT_RULE_TEXT"]["hvac_flush"], "CO₂ > 900 ppm  ∨  BPI < 85%")
 
     def test_never_activates_by_itself(self):

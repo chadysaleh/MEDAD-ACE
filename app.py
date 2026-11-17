@@ -23,6 +23,7 @@ import base64
 import html
 import importlib
 import io
+import math
 import sys
 import time
 from datetime import datetime
@@ -154,6 +155,20 @@ def _resolve_theme_mode() -> str:
     return mode if mode in THEME_PALETTES else "dark"
 
 
+def _repair_theme_state() -> None:
+    """An empty or unknown ?theme= (or a corrupted widget value) would leave the theme control with
+    no option selected. Drop the bad value so the control falls back to its default (dark), which
+    is also the theme the page renders in."""
+    try:
+        if "theme" in st.query_params and st.query_params.get("theme") not in THEME_PALETTES:
+            del st.query_params["theme"]
+        if "theme" in st.session_state and st.session_state["theme"] not in THEME_PALETTES:
+            del st.session_state["theme"]
+    except Exception:
+        pass
+
+
+_repair_theme_state()
 THEME_MODE = _resolve_theme_mode()
 T = THEME_PALETTES[THEME_MODE]
 
@@ -253,14 +268,81 @@ def sbs_top_contributors(co2: float, tvoc: float, pm25: float, occupancy: float,
     return [SBS_FACTOR_LABELS[factor] for factor, _ in ranked[:top_n]]
 
 
+# --------------------------------------------------------------------------
+# Thresholds: the single source for every threshold the UI DISPLAYS (rule text, chart lines, tile
+# colours, SBS bands) and for the alert release (hysteresis) levels. evaluate_alerts() keeps its own
+# literals (it is the engine and is never edited); tests/test_state_machines.py evaluates it just
+# below and just above every activation value here, so the two can never drift apart unnoticed.
+# --------------------------------------------------------------------------
+THRESHOLDS = {
+    # HVAC flush: CO2 > co2_flush or BPI < bpi_flush; once on, held until CO2 < co2_flush_clear.
+    "co2_flush": 900, "bpi_flush": 85, "co2_flush_clear": 870,
+    "bpi_critical": 70,                       # BPI below this makes the flush critical (status Critical)
+    # Cleaning ticket: occupancy > occupancy_clean or TVOC > tvoc_clean; held until both are back at/below *_clear.
+    "occupancy_clean": 50, "tvoc_clean": 300, "occupancy_clean_clear": 45, "tvoc_clean_clear": 270,
+    "tvoc_critical": 600,                     # display only: TVOC tile / chart turns critical
+    # HEPA filter: PM2.5 > pm25_hepa (or Severe dust and rising); the PM2.5 part is held until < pm25_hepa_clear.
+    "pm25_hepa": 35, "pm25_hepa_clear": 32,
+    "pm25_critical": 75,                      # display only
+    # Pandemic protocol: flu > 7 or sickness > 7; held until both are <= *_clear.
+    "flu_pandemic": 7, "sickness_pandemic": 7, "flu_pandemic_clear": 6, "sickness_pandemic_clear": 6,
+    # SBS: alert at sbs_alert (held until < sbs_alert_clear); band cut-offs Moderate / High / Severe.
+    "sbs_alert": 65, "sbs_alert_clear": 60,
+    "sbs_moderate": 40, "sbs_high": 65, "sbs_severe": 85,
+    # Building Health Rating colours (display only).
+    "health_ok": 70, "health_risk": 45,
+}
+
+
+def co2_for_bpi(target_bpi: float) -> float:
+    """The highest CO2 (ppm) at which calc_bpi() is still >= `target_bpi` (any CO2 above it gives a
+    lower BPI), found by bisection on calc_bpi itself, so it follows the engine's formula whatever
+    it is (calc_bpi decreases with CO2)."""
+    lo, hi = 0.0, 10_000.0
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        if calc_bpi(mid) >= target_bpi:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+# The CO2 at which the HVAC flush really fires (BPI < 85 comes before CO2 > 900: about 886 ppm), and
+# the CO2 at which BPI < 70 makes the flush critical (about 1171 ppm). Chart lines and CO2 tile
+# colours use these, so a tile turns red exactly when the status turns Critical.
+CO2_FLUSH_EFFECTIVE = min(float(THRESHOLDS["co2_flush"]), co2_for_bpi(THRESHOLDS["bpi_flush"]))
+CO2_CRITICAL_EFFECTIVE = co2_for_bpi(THRESHOLDS["bpi_critical"])
+
+# (band, lower bound, upper bound) for the SBS score, lowest first.
+# (warn, critical) colour breakpoints of the zone CO2 / TVOC / PM2.5 tiles.
+CO2_TILE_LEVELS = (CO2_FLUSH_EFFECTIVE, CO2_CRITICAL_EFFECTIVE)
+TVOC_TILE_LEVELS = (THRESHOLDS["tvoc_clean"], THRESHOLDS["tvoc_critical"])
+PM25_TILE_LEVELS = (THRESHOLDS["pm25_hepa"], THRESHOLDS["pm25_critical"])
+
+SBS_BAND_RANGES = (
+    ("Low", 0, THRESHOLDS["sbs_moderate"]),
+    ("Moderate", THRESHOLDS["sbs_moderate"], THRESHOLDS["sbs_high"]),
+    ("High", THRESHOLDS["sbs_high"], THRESHOLDS["sbs_severe"]),
+    ("Severe", THRESHOLDS["sbs_severe"], 100),
+)
+
+
 def sbs_risk_band(score: float) -> str:
-    if score >= 85:
-        return "Severe"
-    if score >= 65:
-        return "High"
-    if score >= 40:
-        return "Moderate"
+    for band, lower, _ in reversed(SBS_BAND_RANGES):
+        if score >= lower:
+            return band
     return "Low"
+
+
+def level_of(value: float, warn: float, crit: float) -> str:
+    """'crit' above `crit`, 'warn' above `warn`, else 'ok' (higher = worse). Strictly above, like
+    evaluate_alerts' rules (TVOC > 300, PM2.5 > 35, BPI < 85 i.e. CO2 > CO2_FLUSH_EFFECTIVE)."""
+    if value > crit:
+        return "crit"
+    if value > warn:
+        return "warn"
+    return "ok"
 
 
 ZONE_STATUS_COLOR = {
@@ -365,28 +447,201 @@ ALERT_META = {
 
 # Human-readable restatement of evaluate_alerts() for the rules panel (display only).
 ALERT_RULE_TEXT = {
-    "hvac_flush": "CO₂ > 900 ppm  ∨  BPI < 85%",
-    "cleaning_ticket": "Occupancy > 50  ∨  TVOC > 300 µg/m³",
-    "hepa_filter": "(Dust = Severe ∧ PM2.5 rising)  ∨  PM2.5 > 35",
-    "pandemic_protocol": "Flu > 7  ∨  Sickness > 7",
-    "sbs_risk": "SBS Risk Score ≥ 65",
+    "hvac_flush": f"CO₂ > {THRESHOLDS['co2_flush']} ppm  ∨  BPI < {THRESHOLDS['bpi_flush']}%",
+    "cleaning_ticket": f"Occupancy > {THRESHOLDS['occupancy_clean']}  ∨  TVOC > {THRESHOLDS['tvoc_clean']} µg/m³",
+    "hepa_filter": f"(Dust = Severe ∧ PM2.5 rising)  ∨  PM2.5 > {THRESHOLDS['pm25_hepa']}",
+    "pandemic_protocol": f"Flu > {THRESHOLDS['flu_pandemic']}  ∨  Sickness > {THRESHOLDS['sickness_pandemic']}",
+    "sbs_risk": f"SBS Risk Score ≥ {THRESHOLDS['sbs_alert']}",
 }
 
-# Live simulation only. The building CO2 there is a slowly drifting mean over the floor, and with
-# about 21-23 people it hovers around the HVAC flush threshold (BPI < 85 is CO2 above about
-# 886 ppm). Once the flush has fired it therefore stays on until the building CO2 is back below
-# this level, instead of switching off and on again (and logging again) every few seconds.
-SIM_HVAC_RELEASE_CO2 = 870
-SIM_HVAC_RULE_NOTE = f"live sim: holds until CO₂ < {SIM_HVAC_RELEASE_CO2}"
+# Release (hysteresis) rule per alert, shown under its condition in the rules panel.
+ALERT_HOLD_NOTE = {
+    "hvac_flush": f"holds until CO₂ < {THRESHOLDS['co2_flush_clear']}",
+    "cleaning_ticket": f"holds until Occupancy ≤ {THRESHOLDS['occupancy_clean_clear']} ∧ TVOC ≤ {THRESHOLDS['tvoc_clean_clear']}",
+    "hepa_filter": f"holds until PM2.5 < {THRESHOLDS['pm25_hepa_clear']}",
+    "pandemic_protocol": f"holds until Flu ≤ {THRESHOLDS['flu_pandemic_clear']} ∧ Sickness ≤ {THRESHOLDS['sickness_pandemic_clear']}",
+    "sbs_risk": f"holds until SBS < {THRESHOLDS['sbs_alert_clear']}",
+}
 
 
-def hold_building_hvac(alert_states: dict, was_active: bool, co2: float) -> dict:
-    """Release hysteresis for the HVAC flush, applied on top of evaluate_alerts() while the live
-    simulation is on: an already active flush is kept while CO2 >= SIM_HVAC_RELEASE_CO2.
-    Never turns the flush on by itself (activation is evaluate_alerts' rule, unchanged)."""
-    if was_active and not alert_states["hvac_flush"] and co2 >= SIM_HVAC_RELEASE_CO2:
-        return {**alert_states, "hvac_flush": True}
-    return alert_states
+def _alert_still_held(key: str, r: dict) -> bool:
+    """Whether an alert that is already active stays on although its activation rule is false.
+    (The building CO2, for one, drifts around the flush level; without this every wiggle across
+    it would switch the flush off and on again and log it again.)"""
+    th = THRESHOLDS
+    if key == "hvac_flush":
+        return not (r["co2"] < th["co2_flush_clear"] and r["bpi"] >= th["bpi_flush"])
+    if key == "cleaning_ticket":
+        return not (r["occupancy"] <= th["occupancy_clean_clear"] and r["tvoc"] <= th["tvoc_clean_clear"])
+    if key == "hepa_filter":
+        # Only the sustained PM2.5 part is held; "Severe dust and rising" is re-evaluated each tick.
+        return r["pm25"] >= th["pm25_hepa_clear"]
+    if key == "pandemic_protocol":
+        return not (r["flu_intensity"] <= th["flu_pandemic_clear"] and r["sickness_index"] <= th["sickness_pandemic_clear"])
+    if key == "sbs_risk":
+        return r["sbs_risk_score"] >= th["sbs_alert_clear"]
+    return False
+
+
+def apply_alert_hysteresis(raw_states: dict, was_active_keys, readings: dict) -> dict:
+    """evaluate_alerts() result plus release hysteresis: an alert in `was_active_keys` whose rule has
+    just gone false stays on until its release level (ALERT_HOLD_NOTE) is reached. Never switches an
+    alert on by itself, so activation is exactly evaluate_alerts'. The input is not mutated."""
+    was = set(was_active_keys or ())
+    states = dict(raw_states)
+    for key, on in raw_states.items():
+        if not on and key in was and _alert_still_held(key, readings):
+            states[key] = True
+    return states
+
+
+SEVERITY_ORDER = ("info", "elevated", "critical")
+
+
+def effective_severity(key: str, readings: dict) -> str:
+    """Severity of an active alert right now: ALERT_META's, except that the HVAC flush is critical
+    once BPI has fallen below THRESHOLDS['bpi_critical']. Banners, chips, the status and the log
+    all use this, so they never disagree."""
+    severity = ALERT_META[key]["severity"]
+    if key == "hvac_flush" and readings["bpi"] < THRESHOLDS["bpi_critical"]:
+        return "critical"
+    return severity
+
+
+def overall_status(active_keys, readings: dict) -> str:
+    """'Critical' if any active alert is critical, 'Elevated' if any is elevated, else 'Normal'
+    (info-only alerts, such as the cleaning ticket, leave the building Normal)."""
+    severities = {effective_severity(k, readings) for k in active_keys}
+    if "critical" in severities:
+        return "Critical"
+    if "elevated" in severities:
+        return "Elevated"
+    return "Normal"
+
+
+# Log record written when an alert switches off (never edits ALERT_META).
+ALERT_CLEAR_META = {
+    "hvac_flush": {
+        "severity": "info",
+        "label": f"{ALERT_META['hvac_flush']['label']} — Cleared",
+        "command": lambda r: f"BACnet/IP >> AHU-3: SET FreshAirDamper=AUTO (Cleared: CO2 {r['co2']:.0f}ppm, BPI {r['bpi']:.0f}%)",
+    },
+    "cleaning_ticket": {
+        "severity": "info",
+        "label": f"{ALERT_META['cleaning_ticket']['label']} — Cleared",
+        "command": lambda r: f"Facilio >> Close Ticket: Zone Cleaning Dispatch (Cleared: Occupancy {r['occupancy']:.0f}, TVOC {r['tvoc']:.0f}µg/m³)",
+    },
+    "hepa_filter": {
+        "severity": "info",
+        "label": f"{ALERT_META['hepa_filter']['label']} — Cleared",
+        "command": lambda r: f"BACnet/IP >> AHU-3: SET FilterReplacement=NONE (Cleared: PM2.5 {r['pm25']:.0f}µg/m³, Dust Risk {r['dust_risk']})",
+    },
+    "pandemic_protocol": {
+        "severity": "info",
+        "label": f"{ALERT_META['pandemic_protocol']['label']} — Cleared",
+        "command": lambda r: f"BACnet/IP >> Building-Wide: SET CO2Target=AUTO, ContinuousPurge=OFF (Cleared: Flu {r['flu_intensity']:.0f}/10, Sickness {r['sickness_index']:.0f}/10)",
+    },
+    "sbs_risk": {
+        "severity": "info",
+        "label": f"{ALERT_META['sbs_risk']['label']} — Cleared",
+        "command": lambda r: f"Facility Advisory >> SBS Risk Score {r['sbs_risk_score']:.0f}/100 ({sbs_risk_band(r['sbs_risk_score'])}) — Cleared",
+    },
+}
+SBS_BAND_ORDER = tuple(band for band, _, _ in SBS_BAND_RANGES)
+
+
+def alert_log_records(states: dict, was_active_keys, readings: dict, prev_sbs_band, now) -> tuple:
+    """Edge records for one evaluation: (records, active key set, SBS band to remember).
+
+    - an alert switching on logs ALERT_META's record, at its effective severity at that moment;
+    - an alert switching off logs its ALERT_CLEAR_META record (info);
+    - while the SBS alert stays on, a change of SBS band logs an escalation (at the alert's
+      severity) or a de-escalation (info), so the log always names the current band."""
+    was = set(was_active_keys or ())
+    records = []
+    for key in ALERT_META:
+        on, before = bool(states.get(key)), key in was
+        if on and not before:
+            meta = ALERT_META[key]
+            records.append({"timestamp": now, "severity": effective_severity(key, readings),
+                            "label": meta["label"], "command": meta["command"](readings)})
+        elif before and not on:
+            meta = ALERT_CLEAR_META[key]
+            records.append({"timestamp": now, "severity": meta["severity"],
+                            "label": meta["label"], "command": meta["command"](readings)})
+    band = sbs_risk_band(readings["sbs_risk_score"]) if states.get("sbs_risk") else None
+    if band and "sbs_risk" in was and prev_sbs_band in SBS_BAND_ORDER and band != prev_sbs_band:
+        up = SBS_BAND_ORDER.index(band) > SBS_BAND_ORDER.index(prev_sbs_band)
+        drivers = sbs_top_contributors(readings["co2"], readings["tvoc"], readings["pm25"], readings["occupancy"],
+                                       readings["dust_risk"], readings["flu_intensity"], readings["sickness_index"])
+        records.append({
+            "timestamp": now,
+            "severity": effective_severity("sbs_risk", readings) if up else "info",
+            "label": f"Sick Building Syndrome Risk {'Escalated' if up else 'De-escalated'} — {band}",
+            "command": (f"Facility Advisory >> SBS Risk Score {readings['sbs_risk_score']:.0f}/100 "
+                        f"({prev_sbs_band} → {band}) — Primary drivers: {', '.join(drivers)}"),
+        })
+    return records, {k for k in ALERT_META if states.get(k)}, band
+
+
+# Automation log: at most this many entries are kept (the oldest are dropped).
+ACTION_LOG_CAP = 500
+
+
+def cap_action_log(log: list, seen: dict, cap: int = ACTION_LOG_CAP) -> tuple:
+    """(log, seen) with the oldest entries beyond `cap` dropped. `seen` maps a view to the log length
+    it last rendered (the NEW-badge boundary); each is shifted down by the number dropped, so the
+    same entries stay NEW and log indexes stay valid."""
+    drop = max(0, len(log) - max(0, int(cap)))
+    if not drop:
+        return log, dict(seen)
+    return log[drop:], {view: max(0, n - drop) for view, n in seen.items()}
+
+
+def sanitize_log_seen(value, log_len: int, views) -> dict:
+    """Per-view NEW-badge boundaries, repaired: an old single int applies to every view; anything
+    missing, corrupted or out of range becomes `log_len` (nothing NEW)."""
+    if type(value) is int:
+        value = {view: value for view in views}
+    if not isinstance(value, dict):
+        value = {}
+    out = {}
+    for view in views:
+        n = value.get(view)
+        out[view] = n if type(n) is int and 0 <= n <= log_len else log_len
+    return out
+
+
+# Baseline (simulation off) clock: one tick (history row, zone step) every BASE_TICK_SECONDS.
+BASE_TICK_SECONDS = 5.0
+BASE_TICK_TOLERANCE = 0.25
+
+
+def tick_due(last_tick_time, now, interval: float = BASE_TICK_SECONDS, tolerance: float = BASE_TICK_TOLERANCE) -> tuple:
+    """(due, new anchor) for the baseline tick clock, anchored like people_sim.advance:
+
+    - no valid anchor yet: due now, the anchor starts at `now`;
+    - due once `now` is within `tolerance` of anchor + interval; the anchor then moves on by exactly
+      one interval, so the delay of the run that ticks is not added to the schedule;
+    - after a long pause (two or more intervals) there is still only ONE tick and the anchor is reset
+      to `now`: no catch-up burst;
+    - a clock that went backwards restarts the anchor without ticking; a non-finite `now` does nothing."""
+    try:
+        now = float(now)
+    except (TypeError, ValueError):
+        return False, last_tick_time
+    if not math.isfinite(now):
+        return False, last_tick_time
+    if type(last_tick_time) not in (int, float) or not math.isfinite(last_tick_time):
+        return True, now
+    if now < last_tick_time - tolerance:
+        return False, now
+    elapsed = now - last_tick_time
+    if elapsed + tolerance < interval:
+        return False, last_tick_time
+    if elapsed + tolerance >= 2 * interval:
+        return True, now
+    return True, last_tick_time + interval
 
 # ==========================================================================
 # UI LAYER
@@ -1298,20 +1553,18 @@ def _icon(name: str) -> str:
 
 
 def _level_color(value: float, warn: float, crit: float) -> str:
-    """Cyan when nominal, amber past `warn`, rose past `crit` (higher = worse)."""
-    if value >= crit:
-        return T["rose"]
-    if value >= warn:
-        return T["amber"]
-    return T["cyan"]
+    """Cyan when nominal, amber above `warn`, rose above `crit` (higher = worse)."""
+    return {"crit": T["rose"], "warn": T["amber"], "ok": T["cyan"]}[level_of(value, warn, crit)]
 
 
 def _bpi_color(bpi: float) -> str:
-    return T["emerald"] if bpi >= 85 else T["amber"] if bpi >= 70 else T["rose"]
+    return (T["emerald"] if bpi >= THRESHOLDS["bpi_flush"]
+            else T["amber"] if bpi >= THRESHOLDS["bpi_critical"] else T["rose"])
 
 
 def _health_color(rating: float) -> str:
-    return T["emerald"] if rating >= 70 else T["amber"] if rating >= 45 else T["rose"]
+    return (T["emerald"] if rating >= THRESHOLDS["health_ok"]
+            else T["amber"] if rating >= THRESHOLDS["health_risk"] else T["rose"])
 
 
 def _zone_code(zone: dict) -> str:
@@ -1691,33 +1944,38 @@ def render_sidebar(logo_b64: str | None, sim_view: dict | None = None, slider_va
 def _alert_banner_specs(alert_states: dict, r: dict) -> list:
     """Banner content for every active warning/critical alert, critical first."""
     band = sbs_risk_band(r["sbs_risk_score"])
+    word = {"critical": "Critical", "elevated": "Warning", "info": "Notice"}
     specs = []
     if alert_states["pandemic_protocol"]:
+        sev = effective_severity("pandemic_protocol", r)
         specs.append({
-            "sev": "critical", "icon": "coronavirus", "kicker": "Critical · Building-wide protocol",
+            "sev": sev, "icon": "coronavirus", "kicker": f"{word[sev]} · Building-wide protocol",
             "title": "Pandemic Mitigation Protocol Active",
             "text": "CO₂ target override to 700 ppm, continuous fresh-air purge cycles engaged building-wide.",
             "meta": f"FLU {r['flu_intensity']:.0f}/10 · SICKNESS {r['sickness_index']:.0f}/10",
         })
     if alert_states["sbs_risk"]:
         drivers = sbs_top_contributors(r["co2"], r["tvoc"], r["pm25"], r["occupancy"], r["dust_risk"], r["flu_intensity"], r["sickness_index"])
+        sev = effective_severity("sbs_risk", r)
         specs.append({
-            "sev": "critical" if band == "Severe" else "elevated", "icon": "sick",
-            "kicker": f"{'Critical' if band == 'Severe' else 'Warning'} · Occupant health",
+            "sev": sev, "icon": "sick",
+            "kicker": f"{word[sev]} · Occupant health",
             "title": f"Sick Building Syndrome Risk: {band}",
             "text": f"Composite SBS score {_floor_text(r['sbs_risk_score'])}/100 — primary drivers: {', '.join(drivers)}.",
             "meta": f"SBS {_floor_text(r['sbs_risk_score'])}/100",
         })
     if alert_states["hvac_flush"]:
+        sev = effective_severity("hvac_flush", r)
         specs.append({
-            "sev": "elevated", "icon": "mode_fan", "kicker": "Warning · HVAC automation",
+            "sev": sev, "icon": "mode_fan", "kicker": f"{word[sev]} · HVAC automation",
             "title": "HVAC Flush — Fresh-Air Intake Boost Engaged",
             "text": "AHU-3 fresh-air damper commanded to 80% to restore cognitive air quality.",
             "meta": f"CO₂ {r['co2']:.0f} PPM · BPI {_floor_text(r['bpi'])}%",
         })
     if alert_states["hepa_filter"]:
+        sev = effective_severity("hepa_filter", r)
         specs.append({
-            "sev": "elevated", "icon": "filter_alt", "kicker": "Warning · Filtration",
+            "sev": sev, "icon": "filter_alt", "kicker": f"{word[sev]} · Filtration",
             "title": "Pre-Emptive HEPA Filter Replacement Required",
             "text": "Particulate load on AHU-3 filters is trending above safe limits — replacement requested.",
             "meta": f"PM2.5 {r['pm25']:.0f} µG/M³ · DUST {r['dust_risk'].upper()}",
@@ -1754,12 +2012,13 @@ def render_kpi_metrics(history: pd.DataFrame, readings: dict, health_rating: flo
     band = sbs_risk_band(sbs)
 
     active_keys = [k for k, on in alert_states.items() if on]
-    active_keys.sort(key=lambda k: ("critical", "elevated", "info").index(ALERT_META[k]["severity"]))
+    sev_of = {k: effective_severity(k, readings) for k in active_keys}
+    active_keys.sort(key=lambda k: -SEVERITY_ORDER.index(sev_of[k]))
     if active_keys:
         chips = "".join(
-            f'<div class="ace-chip" style="--c:{SEVERITY_COLOR[ALERT_META[k]["severity"]]}">'
+            f'<div class="ace-chip" style="--c:{SEVERITY_COLOR[sev_of[k]]}">'
             f'{_icon("bolt")}{_esc(ALERT_META[k]["label"])}'
-            f'<span class="sev">{SEVERITY_TAG[ALERT_META[k]["severity"]]}</span></div>'
+            f'<span class="sev">{SEVERITY_TAG[sev_of[k]]}</span></div>'
             for k in active_keys
         )
     else:
@@ -1785,7 +2044,7 @@ def render_kpi_metrics(history: pd.DataFrame, readings: dict, health_rating: flo
         "</div>"
     )
 
-    occ_color = T["amber"] if readings["occupancy"] > 50 else T["cyan"]
+    occ_color = T["amber"] if readings["occupancy"] > THRESHOLDS["occupancy_clean"] else T["cyan"]
     focus = st.session_state.get("metric_focus_overview")
     tiles = [
         ("bpi", "Brain Power Index", kpi_tile_html(
@@ -1898,7 +2157,8 @@ def build_co2_bpi_figure(hist: pd.DataFrame) -> go.Figure:
     layout["yaxis2"] = _secondary_axis([0, 105])
     layout["xaxis"]["range"] = _x_range(x)
     fig.update_layout(**layout)
-    _threshold(fig, 900, "y", T["amber"], "HVAC FLUSH · 900 PPM")
+    _threshold(fig, CO2_FLUSH_EFFECTIVE, "y", T["amber"],
+               f"HVAC FLUSH · {CO2_FLUSH_EFFECTIVE:.0f} PPM (BPI < {THRESHOLDS['bpi_flush']})")
     return fig
 
 
@@ -1915,9 +2175,18 @@ def build_tvoc_pm25_figure(hist: pd.DataFrame) -> go.Figure:
     layout["yaxis2"] = _secondary_axis([0, pm_hi])
     layout["xaxis"]["range"] = _x_range(x)
     fig.update_layout(**layout)
-    _threshold(fig, 300, "y", T["blue"], "TVOC 300")
-    _threshold(fig, 35, "y2", T["violet"], "PM2.5 35", right=True)
+    _threshold(fig, THRESHOLDS["tvoc_clean"], "y", T["blue"], f"TVOC {THRESHOLDS['tvoc_clean']}")
+    _threshold(fig, THRESHOLDS["pm25_hepa"], "y2", T["violet"], f"PM2.5 {THRESHOLDS['pm25_hepa']}", right=True)
     return fig
+
+
+def _add_sbs_bands(fig: go.Figure) -> None:
+    """Faint SBS band backgrounds plus a labelled line at each band's lower bound (SBS_BAND_RANGES)."""
+    for band, b_lo, b_hi in SBS_BAND_RANGES:
+        fig.add_shape(type="rect", xref="paper", x0=0, x1=1, yref="y", y0=b_lo, y1=b_hi,
+                      fillcolor=_rgba(ZONE_STATUS_COLOR[band], 0.05), line_width=0, layer="below")
+    for band, b_lo, _ in SBS_BAND_RANGES[1:]:
+        _threshold(fig, b_lo, "y", ZONE_STATUS_COLOR[band], f"{band.upper()} {b_lo}", right=True)
 
 
 def build_sbs_figure(hist: pd.DataFrame) -> go.Figure:
@@ -1925,16 +2194,12 @@ def build_sbs_figure(hist: pd.DataFrame) -> go.Figure:
     current_band = sbs_risk_band(float(hist["sbs_risk_score"].iloc[-1]))
     color = ZONE_STATUS_COLOR[current_band]
     fig = go.Figure([_area_trace(x, hist["sbs_risk_score"], color, "SBS", "/100", lo=0, hi=100, alpha=0.38, fmt=".1f")])
-    for lo, hi, band in ((0, 40, "Low"), (40, 65, "Moderate"), (65, 85, "High"), (85, 100, "Severe")):
-        fig.add_shape(type="rect", xref="paper", x0=0, x1=1, yref="y", y0=lo, y1=hi,
-                      fillcolor=_rgba(ZONE_STATUS_COLOR[band], 0.05), line_width=0, layer="below")
     layout = _base_layout()
     layout["yaxis"]["range"] = [0, 100]
     layout["yaxis"]["showgrid"] = False
     layout["xaxis"]["range"] = _x_range(x)
     fig.update_layout(**layout)
-    for y, band in ((40, "Moderate"), (65, "High"), (85, "Severe")):
-        _threshold(fig, y, "y", ZONE_STATUS_COLOR[band], f"{band.upper()} {y}", right=True)
+    _add_sbs_bands(fig)
     return fig
 
 
@@ -1981,16 +2246,21 @@ ZONE_METRICS = ("co2", "tvoc", "pm25", "occupancy", "bpi", "sbs")
 # reference lines (value, label, colour token). "score" metrics are drawn on a fixed 0-100 axis.
 METRIC_SPECS = {
     "co2": dict(label="CO₂", unit="ppm", color="cyan", lo=400, hi=1100, fmt=".0f", score=False,
-                marks=[(900, "HVAC FLUSH · 900", "amber"), (1200, "CRITICAL · 1200", "rose")]),
+                marks=[(CO2_FLUSH_EFFECTIVE, f"HVAC FLUSH · {CO2_FLUSH_EFFECTIVE:.0f} (BPI {THRESHOLDS['bpi_flush']})", "amber"),
+                       (CO2_CRITICAL_EFFECTIVE, f"CRITICAL · {CO2_CRITICAL_EFFECTIVE:.0f} (BPI {THRESHOLDS['bpi_critical']})", "rose")]),
     "tvoc": dict(label="TVOC", unit="µg/m³", color="blue", lo=0, hi=450, fmt=".0f", score=False,
-                 marks=[(300, "ALERT · 300", "amber"), (600, "CRITICAL · 600", "rose")]),
+                 marks=[(THRESHOLDS["tvoc_clean"], f"ALERT · {THRESHOLDS['tvoc_clean']}", "amber"),
+                        (THRESHOLDS["tvoc_critical"], f"CRITICAL · {THRESHOLDS['tvoc_critical']}", "rose")]),
     "pm25": dict(label="PM2.5", unit="µg/m³", color="violet", lo=0, hi=60, fmt=".0f", score=False,
-                 marks=[(35, "ALERT · 35", "amber"), (75, "CRITICAL · 75", "rose")]),
+                 marks=[(THRESHOLDS["pm25_hepa"], f"ALERT · {THRESHOLDS['pm25_hepa']}", "amber"),
+                        (THRESHOLDS["pm25_critical"], f"CRITICAL · {THRESHOLDS['pm25_critical']}", "rose")]),
     "occupancy": dict(label="Occupancy", unit="persons", color="cyan", lo=0, hi=10, fmt=".0f", score=False, marks=[]),
     "bpi": dict(label="Brain Power Index", unit="%", color="emerald", lo=0, hi=100, fmt=".1f", score=True,
-                marks=[(85, "OPTIMAL · 85", "emerald"), (70, "CRITICAL · 70", "rose")]),
+                marks=[(THRESHOLDS["bpi_flush"], f"OPTIMAL · {THRESHOLDS['bpi_flush']}", "emerald"),
+                       (THRESHOLDS["bpi_critical"], f"CRITICAL · {THRESHOLDS['bpi_critical']}", "rose")]),
     "health": dict(label="Building Health Rating", unit="/100", color="emerald", lo=0, hi=100, fmt=".1f", score=True,
-                   marks=[(70, "HEALTHY · 70", "emerald"), (45, "AT RISK · 45", "amber")]),
+                   marks=[(THRESHOLDS["health_ok"], f"HEALTHY · {THRESHOLDS['health_ok']}", "emerald"),
+                          (THRESHOLDS["health_risk"], f"AT RISK · {THRESHOLDS['health_risk']}", "amber")]),
     "sbs": dict(label="SBS Risk Score", unit="/100", color="emerald", lo=0, hi=100, fmt=".1f", score=True, marks=[]),
 }
 
@@ -2085,14 +2355,11 @@ def build_metric_figure(metric: str, times: list, values, *, zone_threshold: int
     fig.update_layout(**layout)
 
     if metric == "sbs":
-        for b_lo, b_hi, band in ((0, 40, "Low"), (40, 65, "Moderate"), (65, 85, "High"), (85, 100, "Severe")):
-            fig.add_shape(type="rect", xref="paper", x0=0, x1=1, yref="y", y0=b_lo, y1=b_hi,
-                          fillcolor=_rgba(ZONE_STATUS_COLOR[band], 0.05), line_width=0, layer="below")
-        for yv, band in ((40, "Moderate"), (65, "High"), (85, "Severe")):
-            _threshold(fig, yv, "y", ZONE_STATUS_COLOR[band], f"{band.upper()} {yv}", right=True)
+        _add_sbs_bands(fig)
     marks = list(spec["marks"])
     if metric == "occupancy":
-        marks = [(zone_threshold, f"CLEANING DISPATCH · {zone_threshold}", "amber")] if zone_threshold else [(50, "HIGH · 50", "amber")]
+        _occ = THRESHOLDS["occupancy_clean"]
+        marks = [(zone_threshold, f"CLEANING DISPATCH · {zone_threshold}", "amber")] if zone_threshold else [(_occ, f"HIGH · {_occ}", "amber")]
     for yv, text, token in marks:
         if lo <= yv <= top:
             _threshold(fig, yv, "y", T[token], text, right=(token == "rose" or yv < 60 and metric == "health"))
@@ -2186,13 +2453,16 @@ def render_terminal_log(indexed_entries: list, *, title: str, new_from: int, emp
     )
 
 
-def render_rules_panel(alert_states: dict, action_log: list, notes: dict | None = None) -> None:
-    """`notes` (live simulation only) adds a short line under a rule's condition."""
+def render_rules_panel(alert_states: dict, action_log: list, notes: dict | None = None,
+                       readings: dict | None = None) -> None:
+    """`notes` adds a short line under a rule's condition (its release rule). With `readings` an
+    active rule takes its effective severity's colour, like its banner and chip."""
     fired = {key: sum(1 for e in action_log if e["label"] == meta["label"]) for key, meta in ALERT_META.items()}
     rows = []
     for key, meta in ALERT_META.items():
         active = alert_states[key]
-        color = SEVERITY_COLOR[meta["severity"]]
+        sev = effective_severity(key, readings) if (active and readings is not None) else meta["severity"]
+        color = SEVERITY_COLOR[sev]
         state = '<span class="ace-dot"></span>ACTIVE' if active else "STANDBY"
         note = (notes or {}).get(key)
         rows.append(
@@ -2514,15 +2784,15 @@ def render_zone_kpis(zone: dict, zone_hist: list, metrics: dict, sim_cap: int | 
     focus = st.session_state.get("metric_focus_zone")
     tiles = [
         ("co2", "CO₂", kpi_tile_html(label="CO₂", icon="co2", value=f"{cur['co2']:.0f}", unit="ppm",
-                      accent=_level_color(cur["co2"], 900, 1200), spark_values=series["co2"], spark_uid="zs-co2",
+                      accent=_level_color(cur["co2"], *CO2_TILE_LEVELS), spark_values=series["co2"], spark_uid="zs-co2",
                       chart="co2", active_chart=focus,
                       delta_html=_delta_html(cur["co2"], prev["co2"], better="down"))),
         ("tvoc", "TVOC", kpi_tile_html(label="TVOC", icon="airwave", value=f"{cur['tvoc']:.0f}", unit="µg/m³",
-                      accent=_level_color(cur["tvoc"], 300, 600), spark_values=series["tvoc"], spark_uid="zs-tvoc",
+                      accent=_level_color(cur["tvoc"], *TVOC_TILE_LEVELS), spark_values=series["tvoc"], spark_uid="zs-tvoc",
                       chart="tvoc", active_chart=focus,
                       delta_html=_delta_html(cur["tvoc"], prev["tvoc"], better="down"))),
         ("pm25", "PM2.5", kpi_tile_html(label="PM2.5", icon="grain", value=f"{cur['pm25']:.0f}", unit="µg/m³",
-                      accent=_level_color(cur["pm25"], 35, 75), spark_values=series["pm25"], spark_uid="zs-pm25",
+                      accent=_level_color(cur["pm25"], *PM25_TILE_LEVELS), spark_values=series["pm25"], spark_uid="zs-pm25",
                       chart="pm25", active_chart=focus,
                       delta_html=_delta_html(cur["pm25"], prev["pm25"], better="down"))),
         ("occupancy", "Occupancy", kpi_tile_html(label="Occupancy", icon="groups", value=f"{cur['occupancy']:.0f}", unit=occ_unit,
@@ -2582,7 +2852,7 @@ def render_manager_actions(zone: dict, reading: dict, sim_cap: int | None = None
     c1, c2, c3 = st.columns(3)
 
     # Each module carries a gauge row so the three buttons line up horizontally.
-    pm_limit = 35  # same PM2.5 level evaluate_alerts() treats as sustained-high
+    pm_limit = THRESHOLDS["pm25_hepa"]  # same PM2.5 level evaluate_alerts() treats as sustained-high
     pm_over = reading["pm25"] > pm_limit
     with c1, st.container(key="ctl_filter"):
         st.html(
@@ -2886,7 +3156,7 @@ if "history" not in st.session_state:
             }
         )
     st.session_state.history = pd.DataFrame(warmup_rows)
-    st.session_state.tick = 10
+    st.session_state.tick = 9  # the last warm-up tick; the first live tick (this very run) is #10
     st.session_state.action_log = []
     st.session_state.active_alerts = set()
     st.session_state.prev_pm25 = warmup_rows[-1]["pm25"]
@@ -2921,8 +3191,28 @@ for _k, _default in (("live_name", ""), ("live_coords", "25.2048, 55.2708")):
     st.session_state[_k] = _v[:120] if isinstance(_v, str) else _default
 if "zone_history" not in st.session_state:
     st.session_state.zone_history = {zone["id"]: [] for zone in ZONES}
-if "log_seen" not in st.session_state:
-    st.session_state.log_seen = 0  # action_log length at the end of the previous run
+
+# Tick / alert / log state, validated every run so a stale or corrupted value never breaks a rerun.
+_v = st.session_state.get("tick")
+st.session_state["tick"] = _v if type(_v) is int and _v >= 0 else 9
+_v = st.session_state.get("_tick_anchor")  # wall time (time.time()) of the tick schedule's anchor
+st.session_state["_tick_anchor"] = float(_v) if type(_v) in (int, float) and math.isfinite(_v) else None
+_v = st.session_state.get("prev_pm25")  # PM2.5 the "rising" test compares with (the previous tick's)
+st.session_state["prev_pm25"] = float(_v) if type(_v) in (int, float) and math.isfinite(_v) else 0.0
+_v = st.session_state.get("active_alerts")
+st.session_state["active_alerts"] = {k for k in _v if k in ALERT_META} if isinstance(_v, (set, list, tuple)) else set()
+_v = st.session_state.get("sbs_alert_band")  # SBS band at the last evaluation while the SBS alert was on
+st.session_state["sbs_alert_band"] = _v if _v in SBS_BAND_ORDER else None
+_v = st.session_state.get("action_log")
+_log_ok = isinstance(_v, list)
+_log = [e for e in _v if isinstance(e, dict) and e.get("severity") in SEVERITY_TAG and isinstance(e.get("label"), str)
+        and isinstance(e.get("command"), str) and isinstance(e.get("timestamp"), datetime)] if _log_ok else []
+_log_ok = _log_ok and len(_log) == len(_v)
+st.session_state["action_log"] = _log
+# Per-view NEW-badge boundary: the action_log length each view showed at the end of its last render.
+_LOG_VIEWS = (NAV_OVERVIEW, NAV_ZONES)
+st.session_state["log_seen"] = sanitize_log_seen(st.session_state.get("log_seen", 0) if _log_ok else None,
+                                                 len(_log), _LOG_VIEWS)
 
 # Live simulation switch. Its toggle is in the sidebar (rendered on every run); the value is
 # validated and re-assigned like the other keys. Everything simulation-related below is gated
@@ -2969,6 +3259,7 @@ logo_b64 = (
 
 sim = None
 sim_view = None
+n_steps = 0
 if sim_on:
     sim = get_sim()
     if not _sim_was_on:
@@ -3030,70 +3321,84 @@ readings = {
     "sbs_risk_score": sbs_risk_score,
 }
 
-current_alert_states = evaluate_alerts(readings, st.session_state.prev_pm25)
-if sim_on:
-    # Live simulation only: release hysteresis for the building HVAC flush (see hold_building_hvac).
-    current_alert_states = hold_building_hvac(current_alert_states, "hvac_flush" in st.session_state.active_alerts, co2)
+# --------------------------------------------------------------------------
+# Tick or not: every rerun evaluates and renders the current inputs, but only a due tick
+# appends a history row, steps the zones and moves the PM2.5 "rising" reference
+# --------------------------------------------------------------------------
+# A widget click (theme, view, tile, zone) is a rerun but not a tick. Ticks come from the clock:
+# with the simulation off every BASE_TICK_SECONDS of wall time (tick_due); with it on, exactly on
+# the runs where ps.advance ran a simulation step. The _sim_clock fragment below reruns the app
+# when the next one is due, so the page stays live while idle.
 
-# Log only newly-activated alerts (edge-triggered) so holding sliders steady
-# doesn't spam duplicate entries every rerun.
 now = datetime.now()
-for key, is_active in current_alert_states.items():
-    was_active = key in st.session_state.active_alerts
-    if is_active and not was_active:
-        meta = ALERT_META[key]
-        st.session_state.action_log.append(
-            {
-                "timestamp": now,
-                "severity": meta["severity"],
-                "label": meta["label"],
-                "command": meta["command"](readings),
-            }
-        )
-        st.session_state.active_alerts.add(key)
-    elif not is_active and was_active:
-        st.session_state.active_alerts.discard(key)
-
-st.session_state.prev_pm25 = pm25
-
-st.session_state.tick += 1
-new_row = pd.DataFrame(
-    [
-        {
-            "tick": st.session_state.tick,
-            "timestamp": now,
-            "co2": co2,
-            "tvoc": tvoc,
-            "pm25": pm25,
-            "occupancy": occupancy,
-            "bpi": bpi,
-            "health_rating": health_rating,
-            "sbs_risk_score": sbs_risk_score,
-        }
-    ]
-)
-st.session_state.history = pd.concat([st.session_state.history, new_row], ignore_index=True).tail(200)
-
-# --------------------------------------------------------------------------
-# Overall risk status
-# --------------------------------------------------------------------------
-
-if current_alert_states["pandemic_protocol"] or bpi < 70 or sbs_risk_score >= 85:
-    risk_status = "Critical"
-elif any(current_alert_states.values()):
-    risk_status = "Elevated"
+_now_ts = time.time()
+if sim_on:
+    tick_now = n_steps > 0
+    if tick_now:
+        st.session_state["_tick_anchor"] = _now_ts  # switching the simulation off continues from here
 else:
-    risk_status = "Normal"
+    tick_now, st.session_state["_tick_anchor"] = tick_due(st.session_state["_tick_anchor"], _now_ts)
+
+if tick_now:
+    # "PM2.5 rising" compares this tick's sample with the previous tick's; between ticks the same
+    # reference is kept, so a click never flips the HEPA alert's dust-and-rising part.
+    try:
+        st.session_state.prev_pm25 = float(st.session_state.history["pm25"].iloc[-1])
+    except Exception:
+        st.session_state.prev_pm25 = float(pm25)
+
+raw_alert_states = evaluate_alerts(readings, st.session_state.prev_pm25)
+# Release hysteresis (both modes): an active alert stays on until its release level is reached.
+current_alert_states = apply_alert_hysteresis(raw_alert_states, st.session_state.active_alerts, readings)
+
+# Edge-triggered log: activations, clears and SBS band changes, so holding sliders steady never
+# repeats an entry.
+_records, st.session_state.active_alerts, st.session_state.sbs_alert_band = alert_log_records(
+    current_alert_states, st.session_state.active_alerts, readings, st.session_state.sbs_alert_band, now)
+st.session_state.action_log.extend(_records)
+st.session_state.action_log, st.session_state.log_seen = cap_action_log(st.session_state.action_log,
+                                                                        st.session_state.log_seen)
+
+if tick_now:
+    st.session_state.tick += 1
+    new_row = pd.DataFrame(
+        [
+            {
+                "tick": st.session_state.tick,
+                "timestamp": now,
+                "co2": co2,
+                "tvoc": tvoc,
+                "pm25": pm25,
+                "occupancy": occupancy,
+                "bpi": bpi,
+                "health_rating": health_rating,
+                "sbs_risk_score": sbs_risk_score,
+            }
+        ]
+    )
+    st.session_state.history = pd.concat([st.session_state.history, new_row], ignore_index=True).tail(200)
+
+# Time of the last tick: the header's "Last Sync" and the overview's "Updated" show this.
+try:
+    tick_time = pd.Timestamp(st.session_state.history["timestamp"].iloc[-1]).to_pydatetime()
+except Exception:
+    tick_time = now
 
 # --------------------------------------------------------------------------
-# Zone simulation — runs every rerun regardless of which view is visible
+# Overall risk status (from the effective severities of the active alerts)
+# --------------------------------------------------------------------------
+
+risk_status = overall_status([k for k, on in current_alert_states.items() if on], readings)
+
+# --------------------------------------------------------------------------
+# Zone simulation — steps on each tick regardless of which view is visible
 # --------------------------------------------------------------------------
 
 selected_zone = next(zone for zone in ZONES if zone["name"] == st.session_state["selected_zone_name"])
 drive_with_sidebar = st.session_state["drive_with_sidebar"]
 
-# Update every zone's readings for this rerun: the selected+driven zone takes
-# the live sidebar values directly, everything else drifts on its own.
+# The selected+driven zone takes the live sidebar values directly on every run (so it follows the
+# sliders at once); on a tick everything else drifts on its own.
 # (While the live simulation is on, the zones were already stepped by it above.)
 if not sim_on:
     _zone_rng = np.random.default_rng(st.session_state.tick)
@@ -3106,7 +3411,7 @@ if not sim_on:
                 "pm25": pm25,
                 "occupancy": occupancy,
             }
-        else:
+        elif tick_now:
             st.session_state.zone_readings[zid] = simulate_zone_step(
                 zone["type"], st.session_state.zone_readings[zid], _zone_rng
             )
@@ -3121,13 +3426,26 @@ else:
 zone_metrics = compute_zone_metrics(st.session_state.zone_readings, dust_risk, flu_intensity, sickness_index,
                                    sim_caps=sim.caps if sim_on else None)
 
-# Per-zone rolling history (UI-only) feeds the zone tiles' sparklines and deltas.
+# Per-zone rolling history (UI-only) feeds the zone tiles' sparklines and deltas: one point per tick.
+# Between ticks the tiles show the current reading as the newest point (display only), so a driven
+# zone and the flu/sickness sliders still show at once.
+_zone_now = {}
 for zone in ZONES:
     zid = zone["id"]
     snapshot = dict(st.session_state.zone_readings[zid])
     snapshot.update(bpi=zone_metrics[zid]["bpi"], sbs=zone_metrics[zid]["score"])
-    st.session_state.zone_history[zid] = (st.session_state.zone_history[zid] + [snapshot])[-40:]
-st.session_state.zone_history_t = (st.session_state.get("zone_history_t", []) + [now.strftime("%H:%M:%S")])[-40:]
+    _zone_now[zid] = snapshot
+    if tick_now:
+        st.session_state.zone_history[zid] = (st.session_state.zone_history[zid] + [snapshot])[-40:]
+if tick_now:
+    st.session_state.zone_history_t = (st.session_state.get("zone_history_t", []) + [now.strftime("%H:%M:%S")])[-40:]
+
+
+def zone_display_history(zid: str) -> list:
+    """The zone's tick history with its newest point replaced by the current reading."""
+    hist = st.session_state.zone_history[zid]
+    return (hist[:-1] if hist else []) + [_zone_now[zid]]
+
 
 # --------------------------------------------------------------------------
 # Render
@@ -3137,12 +3455,24 @@ st.session_state.zone_history_t = (st.session_state.get("zone_history_t", []) + 
 # *before* the script — so the log is complete before any view reads it, the
 # same guarantee the old "process Zones tab first" ordering provided.
 
-log_new_from = st.session_state.log_seen
-view, theme_choice = render_header(risk_status, sum(current_alert_states.values()), st.session_state.tick, now, logo_b64)
+view, theme_choice = render_header(risk_status, sum(current_alert_states.values()), st.session_state.tick, tick_time,
+                                   logo_b64)
+if view not in _LOG_VIEWS:
+    view = NAV_OVERVIEW
+# Entries logged since this view was last rendered get the NEW badge (each view keeps its own
+# boundary, so an alert that fired while the other view was showing is still NEW here).
+log_new_from = st.session_state.log_seen[view]
 
 # Safety net: the palette was resolved before the theme control rendered. They
 # agree by construction, but if they ever diverge, redraw once with the control's value.
 if theme_choice in THEME_PALETTES and theme_choice != THEME_MODE:
+    st.rerun()
+# An empty or unknown ?theme= on the first load leaves the control with no value for that one run
+# (it reads the URL the session started with). _repair_theme_state dropped the bad value; one more
+# run shows the control on its default, highlighted. At most once in a row, so it can never loop.
+_theme_reran = st.session_state.get("_theme_reran") is True
+st.session_state["_theme_reran"] = theme_choice not in THEME_PALETTES and not _theme_reran
+if st.session_state["_theme_reran"]:
     st.rerun()
 
 if view == NAV_ZONES:
@@ -3195,9 +3525,9 @@ if view == NAV_ZONES:
         + _mode_chip
         + _chip("Click a tile to chart it", T["cyan"]),
     )
-    render_zone_kpis(selected_zone, st.session_state.zone_history[selected_zone["id"]], sel_metrics, sim_cap=sel_cap)
-    render_zone_metric_panel(selected_zone, st.session_state.zone_history[selected_zone["id"]], st.session_state.zone_history_t,
-                             sim_cap=sel_cap)
+    _sel_hist = zone_display_history(selected_zone["id"])
+    render_zone_kpis(selected_zone, _sel_hist, sel_metrics, sim_cap=sel_cap)
+    render_zone_metric_panel(selected_zone, _sel_hist, st.session_state.get("zone_history_t", []), sim_cap=sel_cap)
 
     section_header("Layer 2 · Integration / Middleware", "Manager Actions", _chip("Facilio CMMS"))
     render_manager_actions(selected_zone, st.session_state.zone_readings[selected_zone["id"]], sim_cap=sel_cap)
@@ -3216,7 +3546,7 @@ if view == NAV_ZONES:
 else:
     render_alert_banners(current_alert_states, readings)
 
-    section_header("Layer 1 · Intelligence", "Building Vitals", _chip("Click a tile to chart it", T["cyan"]) + _chip(f"Updated {now:%H:%M:%S}"))
+    section_header("Layer 1 · Intelligence", "Building Vitals", _chip("Click a tile to chart it", T["cyan"]) + _chip(f"Updated {tick_time:%H:%M:%S}"))
     render_kpi_metrics(
         st.session_state.history, readings, health_rating, risk_status, current_alert_states,
         zones_in_alarm=sum(1 for m in zone_metrics.values() if m["band"] in ("High", "Severe")),
@@ -3249,40 +3579,45 @@ else:
             height=420,
         )
     with rules_col:
-        render_rules_panel(current_alert_states, st.session_state.action_log,
-                           {"hvac_flush": SIM_HVAC_RULE_NOTE} if sim_on else None)
+        render_rules_panel(current_alert_states, st.session_state.action_log, ALERT_HOLD_NOTE, readings)
 
 render_footer()
-st.session_state.log_seen = len(st.session_state.action_log)
+st.session_state.log_seen = {**st.session_state.log_seen, view: len(st.session_state.action_log)}
 
-# Simulation clock: only while on, a fragment timer that turns into one full-app rerun every
-# STEP_SECONDS (each rerun advances the roster by wall time). The body does nothing on the
-# invocation inside a normal run; it reruns the app only on its own timer-driven runs, and only
-# when a sim step is due. (Streamlit 1.58's frontend can leak an auto-rerun interval when a new
-# run starts right after the one that declared it; the due check stops such a stray timer from
-# multiplying full reruns.) With the simulation off the fragment is never created.
+# Clock: a fragment timer that turns into one full-app rerun when the next tick is due, so the page
+# stays live while idle (simulation off: every BASE_TICK_SECONDS, tick_due; on: every STEP_SECONDS,
+# ps.advance). The body does nothing on the invocation inside a normal run; it reruns the app only
+# on its own timer-driven runs, and only when a tick is due. (Streamlit 1.58's frontend can leak an
+# auto-rerun interval when a new run starts right after the one that declared it; the due check
+# stops such a stray timer from multiplying full reruns.)
+if _hover_keeper is not None:
+    _hover_keeper(key="hover_keeper")
+
+# The browser restarts the timer each time a run declares it, so a fixed period would fire late by
+# the time the run took, every tick. Instead the period is the time left until the next tick is due
+# on the anchored schedule, so the clock keeps its period on average.
 if sim_on:
-    if _hover_keeper is not None:
-        _hover_keeper(key="hover_keeper")
+    _anchor, _clock_full = getattr(sim, "last_step_time", None), ps.STEP_SECONDS
+else:
+    _anchor, _clock_full = st.session_state.get("_tick_anchor"), BASE_TICK_SECONDS
+_clock_period = _clock_full
+if type(_anchor) in (int, float) and math.isfinite(_anchor):
+    _clock_period = min(_clock_full, max(0.3, _anchor + _clock_full - time.time()))
 
-    # The browser restarts the timer each time a run declares it, so a fixed STEP_SECONDS period
-    # would fire STEP_SECONDS after this point of the run, i.e. late by the time the run took, every
-    # step. Instead the period is the time left until the next step is due on the engine's anchored
-    # schedule (ps.advance), so the clock keeps STEP_SECONDS on average.
-    _anchor = getattr(sim, "last_step_time", None)
-    _clock_period = ps.STEP_SECONDS
-    if isinstance(_anchor, (int, float)) and np.isfinite(_anchor):
-        _clock_period = min(ps.STEP_SECONDS, max(0.3, _anchor + ps.STEP_SECONDS - time.time()))
 
-    @st.fragment(run_every=_clock_period if sim_on else None)
-    def _sim_clock() -> None:
-        ctx = get_script_run_ctx()
-        if ctx is None or not ctx.fragment_ids_this_run:
-            return  # the invocation inside a normal run
+@st.fragment(run_every=_clock_period)
+def _sim_clock() -> None:
+    ctx = get_script_run_ctx()
+    if ctx is None or not ctx.fragment_ids_this_run:
+        return  # the invocation inside a normal run
+    if st.session_state.get("sim_on"):
         roster = st.session_state.get(SIM_KEY)
         last = getattr(roster, "last_step_time", None)
-        if (not st.session_state.get("sim_on") or not isinstance(last, (int, float))
-                or time.time() - last + ps.STEP_TOLERANCE >= ps.STEP_SECONDS):
-            st.rerun()  # timer-driven and a step is due: one full-app rerun
+        due = not isinstance(last, (int, float)) or time.time() - last + ps.STEP_TOLERANCE >= ps.STEP_SECONDS
+    else:
+        due, _ = tick_due(st.session_state.get("_tick_anchor"), time.time())
+    if due:
+        st.rerun()  # timer-driven and a tick is due: one full-app rerun
 
-    _sim_clock()
+
+_sim_clock()

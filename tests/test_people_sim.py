@@ -27,7 +27,7 @@ import people_sim as ps  # noqa: E402
 
 _APP_NAMES = {
     "ZONES", "ZONE_TYPE_BOUNDS", "ZONE_TYPE_BASELINE", "calc_bpi", "calc_sbs_risk_score",
-    "_sbs_factor_contributions", "SBS_WEIGHTS", "_DUST_RISK_SCORE", "sbs_risk_band",
+    "_sbs_factor_contributions", "SBS_WEIGHTS", "_DUST_RISK_SCORE", "sbs_risk_band", "THRESHOLDS", "SBS_BAND_RANGES",
 }
 
 
