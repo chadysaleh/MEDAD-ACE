@@ -1311,6 +1311,12 @@ header[data-testid="stHeader"] [role="button"] { pointer-events: auto; }
   display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end;
   font-family: var(--ace-mono); font-size: 0.66rem; color: var(--ace-text-faint); letter-spacing: 0.08em; text-transform: uppercase;
 }
+/* Narrow screens: the chips drop under the title instead of squeezing it onto two lines. */
+@media (max-width: 640px) {
+  .ace-sec { flex-wrap: wrap; align-items: flex-start; }
+  .ace-sec-title { white-space: nowrap; }
+  .ace-sec-aside { justify-content: flex-start; flex: 1 1 100%; }
+}
 .ace-chip-sm {
   font-family: var(--ace-mono); font-size: 0.62rem; letter-spacing: 0.12em; text-transform: uppercase; font-weight: 600;
   color: var(--c, var(--ace-text-dim)); border: 1px solid color-mix(in srgb, var(--c, var(--ace-text-faint)) 55%, transparent);
