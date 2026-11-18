@@ -14,6 +14,7 @@ import ast
 import math
 import os
 import random
+from unittest import mock
 import shutil
 import subprocess
 import sys
@@ -440,7 +441,24 @@ def fingerprint(at) -> tuple:
             tuple(sorted(ss["clean_gate_armed"])), ss["sim_invariant_failures"])
 
 
+class _FrozenClock:
+    """time.time() that only moves when the script says so, so two runs of the same script see the same
+    elapsed time (real jitter between reruns would otherwise add an extra simulation step to one of them)."""
+
+    def __init__(self):
+        self.t = time.time()
+
+    def __call__(self):
+        return self.t
+
+
 def scripted_run(path, seed: int, sim: bool, steps: int, touch_key: bool) -> list:
+    clk = _FrozenClock()
+    with mock.patch("time.time", clk):
+        return _scripted_run(path, seed, sim, steps, touch_key, clk)
+
+
+def _scripted_run(path, seed: int, sim: bool, steps: int, touch_key: bool, clk) -> list:
     """The same `steps` interactions (ticks, sliders, dust, views, theme, zones, drive, tickets, people)
     on the app at `path`; the fingerprint after each. `touch_key` sets the new switch off explicitly."""
     rnd = random.Random(seed)
@@ -456,10 +474,8 @@ def scripted_run(path, seed: int, sim: bool, steps: int, touch_key: bool) -> lis
         nav = at.radio(key="nav").value
         a = rnd.choice(["tick", "tick", "tick", "slider", "dust", "nav", "theme", "zone", "drive", "ticket",
                         "people"])
-        if a != "tick":
-            fresh(at)
         if a == "tick":
-            elapse(at, 5.0)
+            clk.t += 5.0
             at.run()
         elif a == "slider" and not sim:
             s = at.sidebar.slider[rnd.randrange(4)]
