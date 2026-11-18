@@ -388,6 +388,94 @@ ZONE_CLEANING_THRESHOLD = {"office": 6, "loft": 30, "meeting_room": 8}
 
 _ZONE_STEP_SIGMA = {"co2": 15.0, "tvoc": 10.0, "pm25": 2.0, "occupancy": 1.5}
 
+# --------------------------------------------------------------------------
+# "Storm affects air quality": dust storm infiltration into the indoor PM2.5 (off by default)
+# --------------------------------------------------------------------------
+# One per-session value, storm_extra (µg/m³ at full exposure), eases toward a target set by the dust risk
+# while the switch is on (to 0 while it is off or the dust is Low), one step per TICK. A zone's PM2.5 shown
+# and scored is its own walk + storm_extra x its exposure (never written into the walk); the building PM2.5
+# (alerts, SBS, KPIs, history) is the slider / simulation value + storm_extra x building_exposure.
+STORM_COUPLING = {
+    "target": {"Low": 0.0, "Medium": 10.0, "Severe": 30.0},  # µg/m³ infiltration the dust risk settles at
+    "ease": 1 / 12,             # share of the gap closed per tick (about 60 s time constant at 5 s ticks)
+    "min_step": 0.25,           # smallest move per tick, so the target is actually reached ...
+    "snap": 0.25,               # ... and within this of the target it snaps onto it
+    "building_exposure": 0.8,   # share of storm_extra the building (whole-floor) PM2.5 gets
+    "zone_cap_factor": 3.0,     # a zone's storm-raised PM2.5 is clipped at this x its type's pm25 upper bound
+    "show_min": 0.5,            # the "+N µg/m³ from dust storm" captions appear from this contribution on
+}
+STORM_EXTRA_MAX = max(STORM_COUPLING["target"].values())
+# Exposure per zone, from the plan (the blueprint grid): the six offices line the outer walls (O1/O2 the
+# north edge, O3/O4 the west/east walls, O5/O6 the south edge) and take the full infiltration; the Loft
+# sits just inside the north offices, a large open area fed by the same air, 0.8; the six meeting rooms
+# are interior rooms around the central hallway, 0.5.
+STORM_EXPOSURE_BY_TYPE = {"office": 1.0, "loft": 0.8, "meeting_room": 0.5}
+STORM_ZONE_EXPOSURE = {z["id"]: STORM_EXPOSURE_BY_TYPE[z["type"]] for z in ZONES}
+
+
+def sanitize_storm_extra(value) -> float:
+    """storm_extra repaired: a finite number clamped to [0, STORM_EXTRA_MAX]; anything else (a non-number,
+    a bool, NaN, an infinity) is 0."""
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return 0.0
+    return float(min(max(value, 0.0), STORM_EXTRA_MAX))
+
+
+def storm_target(dust_risk, coupled) -> float:
+    """The infiltration storm_extra eases toward: the dust risk's STORM_COUPLING target while the switch is
+    on (`coupled` is True), else 0 (also for an unknown dust risk)."""
+    if coupled is not True or not isinstance(dust_risk, str):
+        return 0.0
+    return float(STORM_COUPLING["target"].get(dust_risk, 0.0))
+
+
+def storm_step(extra, target) -> float:
+    """One tick of storm_extra toward `target`: 1/12 of the gap, at least min_step, never past the target;
+    within `snap` of it, exactly the target. Both inputs are repaired first (sanitize_storm_extra)."""
+    extra, target = sanitize_storm_extra(extra), sanitize_storm_extra(target)
+    gap = target - extra
+    if abs(gap) <= STORM_COUPLING["snap"]:
+        return target
+    step = min(max(abs(gap) * STORM_COUPLING["ease"], STORM_COUPLING["min_step"]), abs(gap))
+    return extra + math.copysign(step, gap)
+
+
+def storm_building_add(extra) -> float:
+    """What the dust storm adds to the building PM2.5 (µg/m³)."""
+    return sanitize_storm_extra(extra) * STORM_COUPLING["building_exposure"]
+
+
+def storm_zone_pm25(zone_id: str, zone_type: str, pm25, extra) -> float:
+    """A zone's PM2.5 with the storm: its own value + storm_extra x its exposure, clipped at
+    zone_cap_factor x its type's pm25 upper bound (a value already above that cap, e.g. a driven zone,
+    is returned as it is). Without a storm contribution the value is returned unchanged."""
+    add = sanitize_storm_extra(extra) * STORM_ZONE_EXPOSURE.get(zone_id, 0.0)
+    if add <= 0:
+        return pm25
+    cap = STORM_COUPLING["zone_cap_factor"] * ZONE_TYPE_BOUNDS[zone_type]["pm25"][1]
+    return float(min(float(pm25) + add, max(cap, float(pm25))))
+
+
+def storm_zone_readings(zone_readings: dict, extra) -> dict:
+    """The zone readings shown and scored: with storm_extra 0 the very same dict (nothing changes); else a
+    copy whose pm25 values carry the storm (storm_zone_pm25). The input (the walk state) is never mutated."""
+    if sanitize_storm_extra(extra) <= 0:
+        return zone_readings
+    types = {z["id"]: z["type"] for z in ZONES}
+    out = {}
+    for zid, r in zone_readings.items():
+        out[zid] = dict(r)
+        if zid in types and isinstance(r, dict) and "pm25" in r:
+            out[zid]["pm25"] = storm_zone_pm25(zid, types[zid], r["pm25"], extra)
+    return out
+
+
+def storm_caption_value(add) -> str | None:
+    """'+N' for a storm contribution of at least show_min µg/m³ (N rounded, at least 1), else None."""
+    if type(add) not in (int, float) or not math.isfinite(add) or add < STORM_COUPLING["show_min"]:
+        return None
+    return f"+{max(1, round(add))}"
+
 
 def simulate_zone_step(zone_type: str, prev: dict, rng: np.random.Generator) -> dict:
     """Small random-walk drift on a zone's 4 readings, clipped to that type's plausible bounds."""
@@ -2097,6 +2185,16 @@ def _chip(text: str, color: str | None = None) -> str:
     return f'<span class="ace-chip-sm"{style}>{_esc(text)}</span>'
 
 
+def _storm_chip(add, prefix: str = "") -> str:
+    """An amber "+N µg/m³ from dust storm" chip for a storm contribution of at least show_min, else "". The
+    unit keeps its case (the chip is upper-cased, which would turn µg into a Greek capital, read as "MG")."""
+    txt = storm_caption_value(add)
+    if not txt:
+        return ""
+    return (f'<span class="ace-chip-sm" style="--c:{T["amber"]}">{_esc(prefix + txt)} '
+            '<span style="text-transform:none">µg/m³</span> FROM DUST STORM</span>')
+
+
 # --------------------------------------------------------------------------
 # Header, navigation, sidebar
 # --------------------------------------------------------------------------
@@ -2236,6 +2334,10 @@ _L1_MIRROR_ROWS = (
     ("tvoc", "airwave", "TVOC", "µg/m³", 0, 1000),
     ("pm25", "grain", "PM2.5", "µg/m³", 0, 150),
     ("occupancy", "groups", "Occupancy", "persons", 0, 150),
+)
+STORM_TOGGLE_HELP = (
+    "When on, a Medium or Severe dust risk slowly raises the indoor PM2.5 (building and rooms, outer-wall "
+    "rooms most) and it settles back once the storm ends; off, the dust risk changes no reading."
 )
 SIM_TOGGLE_HELP = (
     "Animated people walk between the rooms. Each room's CO₂, TVOC and PM2.5 follow its headcount, and the "
@@ -3732,6 +3834,10 @@ st.session_state["selected_zone_name"] = st.session_state["_zone_sel"] = _sel
 st.session_state["drive_with_sidebar"] = bool(st.session_state.get("drive_with_sidebar", False))
 _v = st.session_state.get("dust_storm_on")  # "Dust storm view" toggle (display only), off by default
 st.session_state["dust_storm_on"] = _v if type(_v) is bool else False
+_v = st.session_state.get("storm_couples_on")  # "Storm affects air quality" toggle, off by default
+st.session_state["storm_couples_on"] = _v if type(_v) is bool else False
+# The storm infiltration (µg/m³ at full exposure, storm_step): repaired to a finite value in [0, max].
+st.session_state["storm_extra"] = sanitize_storm_extra(st.session_state.get("storm_extra"))
 # Same cleanup guard for the live-feed controls, which only exist while the toggle is on
 # (and the manual dust slider, which is hidden while a live reading drives the risk).
 # Initial values live in session state (not as widget defaults) so re-assigning them
@@ -3898,7 +4004,37 @@ dust_live = inputs["dust_live"]
 dust_status = inputs["dust_status"]  # "live" | "stale" | "manual"
 
 # --------------------------------------------------------------------------
-# Compute this tick's readings
+# Tick or not: every rerun evaluates and renders the current inputs, but only a due tick
+# appends a history row, steps the zones, eases the storm infiltration and moves the PM2.5
+# "rising" reference
+# --------------------------------------------------------------------------
+# A widget click (theme, view, tile, zone) is a rerun but not a tick. Ticks come from the clock:
+# with the simulation off every BASE_TICK_SECONDS of wall time (tick_due); with it on, exactly on
+# the runs where ps.advance ran a simulation step. The _sim_clock fragment below reruns the app
+# when the next one is due, so the page stays live while idle.
+
+now = datetime.now()
+_now_ts = time.time()
+if sim_on:
+    tick_now = n_steps > 0
+    if tick_now:
+        st.session_state["_tick_anchor"] = _now_ts  # switching the simulation off continues from here
+else:
+    tick_now, st.session_state["_tick_anchor"] = tick_due(st.session_state["_tick_anchor"], _now_ts)
+
+# "Storm affects air quality": on a tick, the infiltration eases toward the dust risk's target (0 while the
+# switch is off: a storm already let in decays smoothly). Off with nothing let in, nothing changes at all.
+if tick_now:
+    st.session_state["storm_extra"] = storm_step(
+        st.session_state["storm_extra"], storm_target(dust_risk, st.session_state["storm_couples_on"]))
+storm_extra = st.session_state["storm_extra"]
+storm_add = storm_building_add(storm_extra)  # µg/m³ the storm adds to the building PM2.5
+pm25_own = pm25                               # the slider's (or the simulation's) own PM2.5
+if storm_add > 0:
+    pm25 = float(pm25_own) + storm_add
+
+# --------------------------------------------------------------------------
+# Compute this tick's readings (PM2.5 with the storm contribution, upstream of alerts, SBS, KPIs, history)
 # --------------------------------------------------------------------------
 
 bpi = calc_bpi(co2)
@@ -3916,24 +4052,6 @@ readings = {
     "sickness_index": sickness_index,
     "sbs_risk_score": sbs_risk_score,
 }
-
-# --------------------------------------------------------------------------
-# Tick or not: every rerun evaluates and renders the current inputs, but only a due tick
-# appends a history row, steps the zones and moves the PM2.5 "rising" reference
-# --------------------------------------------------------------------------
-# A widget click (theme, view, tile, zone) is a rerun but not a tick. Ticks come from the clock:
-# with the simulation off every BASE_TICK_SECONDS of wall time (tick_due); with it on, exactly on
-# the runs where ps.advance ran a simulation step. The _sim_clock fragment below reruns the app
-# when the next one is due, so the page stays live while idle.
-
-now = datetime.now()
-_now_ts = time.time()
-if sim_on:
-    tick_now = n_steps > 0
-    if tick_now:
-        st.session_state["_tick_anchor"] = _now_ts  # switching the simulation off continues from here
-else:
-    tick_now, st.session_state["_tick_anchor"] = tick_due(st.session_state["_tick_anchor"], _now_ts)
 
 if tick_now:
     # "PM2.5 rising" compares this tick's sample with the PM2.5 of 3 ticks ago, once the previous tick
@@ -4014,7 +4132,7 @@ if not sim_on:
     for zone in ZONES:
         zid = zone["id"]
         if zid == drive_zone_id:
-            st.session_state.zone_readings[zid] = driven_zone_reading(zone["type"], co2, tvoc, pm25, occupancy)
+            st.session_state.zone_readings[zid] = driven_zone_reading(zone["type"], co2, tvoc, pm25_own, occupancy)
         elif tick_now:
             st.session_state.zone_readings[zid] = step_zone(zone["type"], st.session_state.zone_readings[zid], _zone_rng)
 else:
@@ -4025,7 +4143,10 @@ else:
     ):
         _sim_note_failure("building or zone occupancy differs from the roster")
 
-zone_metrics = compute_zone_metrics(st.session_state.zone_readings, dust_risk, flu_intensity, sickness_index,
+# The zone readings shown and scored: each zone's own walk plus the dust storm's share (storm_zone_readings;
+# the very same dict while storm_extra is 0). The walk state in session_state.zone_readings never takes it.
+zone_view = storm_zone_readings(st.session_state.zone_readings, storm_extra)
+zone_metrics = compute_zone_metrics(zone_view, dust_risk, flu_intensity, sickness_index,
                                    sim_caps=sim.caps if sim_on else None)
 
 # Cleaning gates, every zone every run (hysteresis): armed at the threshold (the simulation capacity
@@ -4043,7 +4164,7 @@ st.session_state["clean_gate_armed"] = {
 _zone_now = {}
 for zone in ZONES:
     zid = zone["id"]
-    snapshot = dict(st.session_state.zone_readings[zid])
+    snapshot = dict(zone_view[zid])
     snapshot.update(bpi=zone_metrics[zid]["bpi"], sbs=zone_metrics[zid]["score"])
     _zone_now[zid] = snapshot
     if tick_now:
@@ -4117,7 +4238,7 @@ if view == NAV_ZONES:
         plan_col, panel_col = st.columns([2.6, 1], gap="medium")
     sel_cap = sim.caps[selected_zone["id"]] if sim_on else None
     with plan_col:
-        render_floor_plan(st.session_state.zone_readings, zone_metrics, selected_zone["id"],
+        render_floor_plan(zone_view, zone_metrics, selected_zone["id"],
                           sim_caps=sim.caps if sim_on else None)
         if sim_on and _people_layer is not None:
             # Outside bp_plan on purpose (everything inside the plan is a grid item): the layer's
@@ -4125,7 +4246,7 @@ if view == NAV_ZONES:
             _people_layer(data=ps.to_client(sim), key="people_layer", on_event_change=_on_people_event)
         if st.session_state["dust_storm_on"] and _dust_layer is not None:
             # Like the people layer: its script appends one canvas to .st-key-bp_plan. Off: not mounted at all.
-            _dust_layer(data=dust_view_payload(dust_risk, st.session_state.zone_readings, THEME_MODE), key="dust_layer")
+            _dust_layer(data=dust_view_payload(dust_risk, zone_view, THEME_MODE), key="dust_layer")
     with panel_col:
         with st.container(key="card_zone_ctl"):
             st.html('<div class="ace-card-kicker">Zone control</div><div class="ace-card-big">Focus a zone</div>')
@@ -4154,6 +4275,10 @@ if view == NAV_ZONES:
                 render_population_control(sim)
             st.toggle("Dust storm view", key="dust_storm_on",
                       help="Shows the dust conditions blowing across the floor plan. Display only: no reading changes.")
+            st.toggle("Storm affects air quality", key="storm_couples_on", help=STORM_TOGGLE_HELP)
+            _storm_txt = storm_caption_value(storm_add)
+            if _storm_txt:
+                st.caption(f":material/storm: **{_storm_txt} µg/m³** building PM2.5 from dust storm")
             st.html(build_zone_summary_html(zone_metrics))
 
     sel_metrics = zone_metrics[selected_zone["id"]]
@@ -4168,6 +4293,7 @@ if view == NAV_ZONES:
         _chip(selected_zone["type"].replace("_", " "))
         + _chip(f"SBS {sel_metrics['band']} · {_floor_text(sel_metrics['score'])}", ZONE_STATUS_COLOR[sel_metrics["band"]])
         + _mode_chip
+        + _storm_chip(zone_view[selected_zone["id"]]["pm25"] - st.session_state.zone_readings[selected_zone["id"]]["pm25"])
         + _chip("Click a tile to chart it", T["cyan"]),
     )
     _sel_hist = zone_display_history(selected_zone["id"])
@@ -4175,7 +4301,7 @@ if view == NAV_ZONES:
     render_zone_metric_panel(selected_zone, _sel_hist, st.session_state.get("zone_history_t", []), sim_cap=sel_cap)
 
     section_header("Layer 2 · Integration / Middleware", "Manager Actions", _chip("Facilio CMMS"))
-    render_manager_actions(selected_zone, st.session_state.zone_readings[selected_zone["id"]], sim_cap=sel_cap)
+    render_manager_actions(selected_zone, zone_view[selected_zone["id"]], sim_cap=sel_cap)
 
     zone_entries = [(i, e) for i, e in enumerate(st.session_state.action_log) if e.get("zone") == selected_zone["name"]]
     section_header("Audit trail", f"Recent Actions — {selected_zone['name']}")
@@ -4191,7 +4317,9 @@ if view == NAV_ZONES:
 else:
     render_alert_banners(current_alert_states, readings, alert_sev)
 
-    section_header("Layer 1 · Intelligence", "Building Vitals", _chip("Click a tile to chart it", T["cyan"]) + _chip(f"Updated {tick_time:%H:%M:%S}"))
+    section_header("Layer 1 · Intelligence", "Building Vitals",
+                   _storm_chip(storm_add, "PM2.5 ") + _chip("Click a tile to chart it", T["cyan"])
+                   + _chip(f"Updated {tick_time:%H:%M:%S}"))
     render_kpi_metrics(
         st.session_state.history, readings, health_rating, risk_status, current_alert_states,
         zones_in_alarm=sum(1 for m in zone_metrics.values() if m["band"] in ("High", "Severe")),
@@ -4205,7 +4333,7 @@ else:
     section_header(
         "Layer 2 · Network / Model",
         "Live Telemetry Trends",
-        _chip(f"Last {min(TREND_WINDOW, len(st.session_state.history))} ticks"),
+        _storm_chip(storm_add, "PM2.5 ") + _chip(f"Last {min(TREND_WINDOW, len(st.session_state.history))} ticks"),
     )
     render_trend_charts(st.session_state.history)
 
