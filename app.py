@@ -397,7 +397,8 @@ _ZONE_STEP_SIGMA = {"co2": 15.0, "tvoc": 10.0, "pm25": 2.0, "occupancy": 1.5}
 # (alerts, SBS, KPIs, history) is the slider / simulation value + storm_extra x building_exposure.
 STORM_COUPLING = {
     "target": {"Low": 0.0, "Medium": 10.0, "Severe": 30.0},  # µg/m³ infiltration the dust risk settles at
-    "ease": 1 / 12,             # share of the gap closed per tick (about 60 s time constant at 5 s ticks)
+    "ease": 1 / 12,             # share of the gap closed per tick while the storm builds (about 60 s time constant)
+    "ease_down": 1 / 6,         # ... and while it fades (about 30 s), so a passed storm is gone in about 90 s
     "min_step": 0.25,           # smallest move per tick, so the target is actually reached ...
     "snap": 0.25,               # ... and within this of the target it snaps onto it
     "building_exposure": 0.8,   # share of storm_extra the building (whole-floor) PM2.5 gets
@@ -430,13 +431,14 @@ def storm_target(dust_risk, coupled) -> float:
 
 
 def storm_step(extra, target) -> float:
-    """One tick of storm_extra toward `target`: 1/12 of the gap, at least min_step, never past the target;
-    within `snap` of it, exactly the target. Both inputs are repaired first (sanitize_storm_extra)."""
+    """One tick of storm_extra toward `target`: 1/12 of the gap rising, 1/6 falling, at least min_step, never
+    past the target; within `snap` of it, exactly the target. Both inputs are repaired first (sanitize_storm_extra)."""
     extra, target = sanitize_storm_extra(extra), sanitize_storm_extra(target)
     gap = target - extra
     if abs(gap) <= STORM_COUPLING["snap"]:
         return target
-    step = min(max(abs(gap) * STORM_COUPLING["ease"], STORM_COUPLING["min_step"]), abs(gap))
+    ease = STORM_COUPLING["ease"] if gap > 0 else STORM_COUPLING["ease_down"]
+    step = min(max(abs(gap) * ease, STORM_COUPLING["min_step"]), abs(gap))
     return extra + math.copysign(step, gap)
 
 

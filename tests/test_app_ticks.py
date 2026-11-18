@@ -8,8 +8,10 @@ Set ACE_STRESS_N to change the number of random interactions per mode (default 2
 import os
 import random
 import sys
+import time
 import unittest
 import warnings
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,7 +66,6 @@ def elapse(at, seconds: float) -> None:
 
 def fresh(at) -> None:
     """Pretend the last tick happened just now (baseline and simulation clocks)."""
-    import time
     at.session_state["_tick_anchor"] = time.time()
     if "people_sim" in at.session_state:
         sim = at.session_state["people_sim"]
@@ -84,7 +85,18 @@ def check_invariants(tc, at):
         tc.assertTrue(0 <= n <= len(ss["action_log"]), (view, n))
 
 
-class TestTicks(unittest.TestCase):
+class FrozenClockCase(unittest.TestCase):
+    """time.time() only moves when a test moves it (elapse/fresh shift the stored anchors instead). On a
+    slow or busy machine a real 5 s tick could otherwise fire in the middle of a test and add a row."""
+
+    def setUp(self):
+        t = time.time()
+        patcher = mock.patch("time.time", lambda: t)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class TestTicks(FrozenClockCase):
     def test_first_run_ticks_ten(self):
         at = new_app()
         self.assertEqual(list(at.session_state["history"]["tick"]), list(range(11)))
@@ -281,7 +293,7 @@ class TestTicks(unittest.TestCase):
         self.assertEqual(at.button_group(key="theme").value, "dark")
 
 
-class TestRandomInteractions(unittest.TestCase):
+class TestRandomInteractions(FrozenClockCase):
     def _stress(self, sim_on: bool, seed: int):
         rnd = random.Random(seed)
         at = new_app()

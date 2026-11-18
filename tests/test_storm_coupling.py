@@ -77,11 +77,18 @@ class TestModel(unittest.TestCase):
         for not_true in (1, "yes", None):
             self.assertEqual(t("Severe", not_true), 0.0, "only a real True switches it on")
 
-    def test_first_steps_close_a_twelfth_of_the_gap(self):
+    def test_first_steps_close_a_twelfth_of_the_gap_rising_a_sixth_falling(self):
         s = M["storm_step"]
         self.assertAlmostEqual(s(0.0, 30.0), 2.5)
         self.assertAlmostEqual(s(2.5, 30.0), 2.5 + 27.5 / 12)
-        self.assertAlmostEqual(s(30.0, 0.0), 27.5)
+        self.assertAlmostEqual(s(30.0, 0.0), 25.0, msg="a passing storm fades twice as fast as it builds")
+        self.assertAlmostEqual(s(30.0, 10.0), 30.0 - 20.0 / 6)
+
+    def test_a_passed_storm_fades_from_view_in_about_two_minutes(self):
+        seq = run_to(30.0, 0.0, 60)
+        ticks_to_hide = next(i for i, v in enumerate(seq) if M["storm_building_add"](v) < M["STORM_COUPLING"]["show_min"])
+        self.assertLessEqual(ticks_to_hide * 5, 120, "the caption chip is gone within 2 minutes of Low")
+        self.assertEqual(seq[-1], 0.0)
 
     def test_rise_reaches_severe_target_bounded_no_overshoot(self):
         seq = run_to(0.0, 30.0, 200)
@@ -182,6 +189,12 @@ class Feed:
 
 class MockedFeed(unittest.TestCase):
     def setUp(self):
+        # time.time() only moves when a test moves it (tick() shifts the stored anchors), so a slow machine
+        # cannot let a real 5 s tick fire in the middle of a "clicks do not tick" step.
+        _t = time.time()
+        _p = mock.patch("time.time", lambda: _t)
+        _p.start()
+        self.addCleanup(_p.stop)
         self._fetch = live_feed.fetch_conditions
         self.feed = Feed()
         live_feed.fetch_conditions = self.feed
@@ -372,7 +385,7 @@ class TestStormInTheApp(MockedFeed):
             tick(at)
             seq.append(at.session_state["storm_extra"])
         steps = [a - b for a, b in zip(seq, seq[1:])]
-        self.assertTrue(all(0 <= d <= max(seq) / 12 + 1e-9 for d in steps), "no jump")
+        self.assertTrue(all(0 <= d <= max(seq) / 6 + 1e-9 for d in steps), "no jump")
         self.assertEqual(seq[-1], 0.0)
         self.assertEqual(building_pm(at), 20.0)
 
@@ -588,7 +601,7 @@ class TestStormFuzz(MockedFeed):
             if ss["tick"] == tick_before:
                 self.assertEqual(extra, extra_before, f"step {i} {action}: moved without a tick")
             else:
-                self.assertLessEqual(abs(extra - extra_before), 2.5 + 1e-9, "at most one eased step per tick")
+                self.assertLessEqual(abs(extra - extra_before), 5.0 + 1e-9, "at most one eased step per tick")
             self.assertGreaterEqual(len(ss["history"]), min(n_before, 200))
         self.assertGreater(at.session_state["tick"], 10)
 
