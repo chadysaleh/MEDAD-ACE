@@ -356,7 +356,9 @@ class TestFeedRefreshAndBackoff(unittest.TestCase):
 class TestViewQuery(unittest.TestCase):
     def test_values(self):
         self.assertEqual(APP["view_query_value"]("zones"), "zones")
+        self.assertEqual(APP["view_query_value"]("docs"), "docs")
         self.assertIsNone(APP["view_query_value"]("overview"))
+        self.assertIsNone(APP["view_query_value"]("bogus"))
         self.assertIsNone(APP["view_query_value"](None))
 
 

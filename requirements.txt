@@ -3,3 +3,4 @@ pandas
 numpy
 plotly>=6.0
 pillow
+watchdog

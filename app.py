@@ -64,6 +64,24 @@ st.set_page_config(
     initial_sidebar_state="auto",
 )
 
+# The dashboard relies on Streamlit 1.58+ (keyed containers, bind="query-params",
+# segmented_control(required=...)). Fail with a clear message, not a traceback.
+def _streamlit_too_old() -> bool:
+    try:
+        return tuple(int(p) for p in st.__version__.split(".")[:2]) < (1, 58)
+    except ValueError:
+        return False
+
+
+if _streamlit_too_old():
+    st.error(
+        f"This dashboard needs Streamlit 1.58 or newer, but this Python is running {st.__version__}.\n\n"
+        "Run it with the project environment:\n\n"
+        "`.venv/bin/streamlit run app.py`\n\n"
+        "or upgrade: `pip install -r requirements.txt`"
+    )
+    st.stop()
+
 # Every color used by custom HTML and Plotly comes from the active palette.
 # Each key is also exported as a CSS custom property (--ace-<key>), so the
 # stylesheet itself contains no hard-coded theme colors.
@@ -178,9 +196,11 @@ SEVERITY_TAG = {"info": "INFO", "elevated": "WARN", "critical": "CRIT"}
 
 NAV_OVERVIEW = "overview"
 NAV_ZONES = "zones"
+NAV_DOCS = "docs"
 NAV_LABELS = {
     NAV_OVERVIEW: ":material/space_dashboard: Building Overview",
     NAV_ZONES: ":material/apartment: Floor Plan & Zones",
+    NAV_DOCS: ":material/menu_book: Documentation",
 }
 
 # --------------------------------------------------------------------------
@@ -1120,8 +1140,8 @@ def resolve_live_dust(fresh, memory, coords, now, max_age: float = DUST_STALE_MA
 
 
 def view_query_value(view) -> str | None:
-    """?view= value for a view: "zones" for the zones view, none (parameter removed) for the overview."""
-    return "zones" if view == "zones" else None
+    """?view= value for a view: "zones" / "docs" for those views, none (parameter removed) for the overview."""
+    return view if view in ("zones", "docs") else None
 
 
 def age_text(seconds) -> str:
@@ -1280,6 +1300,12 @@ header[data-testid="stHeader"] [role="button"] { pointer-events: auto; }
 @media (max-width: 640px) {
   .st-key-nav label[data-baseweb="radio"] { padding: 9px 10px 10px; }
   .st-key-nav label[data-baseweb="radio"] p { font-size: 0.66rem; letter-spacing: 0.06em; }
+}
+@media (max-width: 480px) {
+  .st-key-nav [role="radiogroup"] { flex-wrap: wrap !important; }
+  .st-key-nav label[data-baseweb="radio"] { padding: 9px 5px 10px; }
+  .st-key-nav label[data-baseweb="radio"] p { font-size: 0.56rem; letter-spacing: 0.02em; }
+  .st-key-nav label[data-baseweb="radio"] [data-testid="stIconMaterial"] { display: none; }
 }
 .st-key-theme { margin-bottom: 6px; }
 .st-key-theme [data-testid="stButtonGroup"] { gap: 0; }
@@ -1477,6 +1503,32 @@ header[data-testid="stHeader"] [role="button"] { pointer-events: auto; }
 [class*="st-key-clkbtn_"] { position: absolute !important; inset: 0; width: 100% !important; height: 100% !important; z-index: 8; margin: 0 !important; }
 [class*="st-key-clkbtn_"] > div, [class*="st-key-clkbtn_"] [data-testid="stButton"] { width: 100% !important; height: 100% !important; }
 [class*="st-key-clkbtn_"] button { width: 100% !important; height: 100% !important; min-height: 0 !important; padding: 0 !important; opacity: 0; cursor: pointer; border-radius: var(--ace-r) !important; }
+
+/* ---------- Documentation view ---------- */
+.ace-doc-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.ace-doc-step, .ace-doc-card {
+  background: linear-gradient(180deg, var(--ace-card-a), var(--ace-card-b)); border: 1px solid var(--ace-border);
+  border-radius: var(--ace-r); box-shadow: var(--ace-shadow); padding: 14px 16px;
+}
+.ace-doc-step { display: flex; gap: 12px; align-items: flex-start; }
+.ace-doc-step .n { font-family: var(--ace-mono); font-size: 1.1rem; font-weight: 700; color: var(--ace-cyan); line-height: 1.2; }
+.ace-doc-step p { margin: 0; font-size: 0.85rem; line-height: 1.45; color: var(--ace-text-dim); }
+.ace-doc-step p b { color: var(--ace-text); font-weight: 600; }
+.ace-doc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
+.ace-doc-card { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ace-doc-card h3 { margin: 2px 0 0; font-family: var(--ace-display); font-size: 1.05rem; font-weight: 600; color: var(--ace-text); }
+.ace-doc-card .lead { margin: 0; font-size: 0.86rem; line-height: 1.45; color: var(--ace-text-dim); }
+.ace-doc-card ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.ace-doc-card li { font-size: 0.82rem; line-height: 1.45; color: var(--ace-text-dim); padding-left: 14px; position: relative; }
+.ace-doc-card li::before { content: ""; position: absolute; left: 0; top: 0.6em; width: 5px; height: 5px; background: var(--ace-cyan); border-radius: 1px; }
+.ace-doc-card li b { color: var(--ace-text); font-weight: 600; }
+.ace-doc-use { margin-top: auto; border-top: 1px dashed var(--ace-border); padding-top: 10px; font-size: 0.82rem; line-height: 1.45; color: var(--ace-text-dim); }
+.ace-doc-use span { display: block; font-family: var(--ace-mono); font-size: 0.6rem; letter-spacing: 0.18em; text-transform: uppercase; color: color-mix(in srgb, var(--ace-emerald) 60%, var(--ace-text)); margin-bottom: 3px; }
+.ace-doc-card .ace-card-kicker { color: var(--ace-cyan-hi); }
+.ace-doc-card.wide { grid-column: 1 / -1; }
+.ace-doc-card code { font-family: var(--ace-mono); font-size: 0.78rem; color: var(--ace-text); background: var(--ace-hover-bg); padding: 1px 5px; border-radius: 2px; }
+@media (max-width: 1100px) { .ace-doc-grid { grid-template-columns: minmax(0, 1fr); } .ace-doc-card.wide { grid-column: auto; } }
+@media (max-width: 800px) { .ace-doc-steps { grid-template-columns: minmax(0, 1fr); } }
 
 /* ---------- Metric detail panel (opens under the tiles) ---------- */
 [class*="st-key-close_metric_"] { display: flex; justify-content: flex-end; }
@@ -3767,6 +3819,76 @@ def render_population_control(sim) -> None:
                       on_click=_sim_add_person)
 
 
+def render_documentation() -> None:
+    """Documentation tab: what each tab and sidebar area does, and one use for it. Static; figures
+    come from THRESHOLDS / the engine so the text cannot drift from the app."""
+    th = THRESHOLDS
+    section_header("Reference", "Documentation", _chip("Proof of concept"))
+
+    steps = (
+        ("1", "<b>Pick a tab.</b> Overview for the whole building, Floor Plan for one room."),
+        ("2", "<b>Set inputs in the sidebar.</b> Turn on Live simulation, or move the sliders."),
+        ("3", "<b>Click to drill in.</b> Any tile shows its chart. Any room opens its telemetry."),
+    )
+    steps_html = "".join(f'<div class="ace-doc-step"><span class="n">{n}</span><p>{t}</p></div>' for n, t in steps)
+
+    def card(title, lead, items, use, wide=False):
+        lis = "".join(f"<li>{i}</li>" for i in items)
+        return (
+            f'<div class="ace-doc-card{" wide" if wide else ""}"><div><div class="ace-card-kicker">{_esc(title[0])}</div>'
+            f"<h3>{_esc(title[1])}</h3></div>"
+            f'<p class="lead">{lead}</p><ul>{lis}</ul>'
+            f'<div class="ace-doc-use"><span>Use case</span>{use}</div></div>'
+        )
+
+    bpi_step = round(calc_bpi(600) - calc_bpi(700))
+    cards = [
+        card(("Tab", "Building Overview"), "Whole-building health at a glance.", [
+            "<b>Building Vitals:</b> Brain Power Index, Building Health, SBS risk and occupancy. Click a tile to chart it.",
+            "<b>Live Telemetry Trends:</b> CO₂, TVOC, PM2.5 and risk over the recent ticks.",
+            "<b>Automation Log:</b> every action the rules dispatched, with a panel showing which rules are active.",
+        ], "Start-of-day check. See which automation fired, and why."),
+        card(("Tab", "Floor Plan & Zones"), "Thirteen rooms, each monitored on its own.", [
+            "<b>Blueprint:</b> click a room to select it. Drag the edge handle to resize; zoom 70–130%.",
+            "<b>Zone telemetry:</b> CO₂, TVOC, PM2.5, occupancy, BPI and SBS for the selected room.",
+            "<b>Manager Actions:</b> raise and resolve Facilio tickets. Every action lands in the room's audit trail.",
+        ], "Find the room with the worst air, open a ticket, mark it resolved."),
+        card(("Sidebar", "Live simulation"), "Animated people move between rooms.", [
+            "Each room's CO₂, TVOC and PM2.5 follow its headcount.",
+            "Building readings are the occupancy-weighted mean of the rooms.",
+            "Add, remove or drag people on the Floor Plan view. The Layer 1 sliders become a read-only readout.",
+        ], "Demo how a crowded meeting room degrades its own air."),
+        card(("Sidebar", "Layer 1 · Sensing"), "Manual building telemetry.", [
+            "Sliders for CO₂, TVOC, PM2.5 and occupancy.",
+            "On the Floor Plan view, <b>Drive with sidebar Layer 1 sliders</b> applies them to the selected room only.",
+        ], "Script a scenario, such as CO₂ at 1,200 ppm, and watch the rules respond."),
+        card(("Sidebar", "Layer 2 · External signals"), "Outside conditions that raise indoor risk.", [
+            "<b>Live dust &amp; wind feed:</b> real readings from Open-Meteo for a preset city, or pasted coordinates. Falls back to the manual dust slider if the feed is down.",
+            "<b>Flu intensity</b> and <b>sickness index</b> (1–10) feed the risk scores.",
+            "<b>Dust storm view</b> draws the storm over the plan. <b>Storm affects air quality</b> adds it to indoor PM2.5.",
+        ], "See how a regional dust event pushes PM2.5, and the HEPA rule, up."),
+        card(("Engine", "Automation rules"), "Edge-triggered: each fires once, then holds until the reading clears.", [
+            f"<b>HVAC flush:</b> CO₂ above {th['co2_flush']} ppm, or BPI below {th['bpi_flush']}.",
+            f"<b>Cleaning ticket:</b> occupancy above {th['occupancy_clean']}, or TVOC above {th['tvoc_clean']} µg/m³.",
+            f"<b>HEPA filter:</b> PM2.5 above {th['pm25_hepa']} µg/m³, or Severe dust and rising.",
+            f"<b>Pandemic protocol:</b> flu intensity or sickness index above {th['flu_pandemic']}.",
+        ], "Know what to expect before changing an input, instead of finding out after."),
+        card(("Reference", "Glossary"), "Terms used across the dashboard.", [
+            f"<b>BPI (Brain Power Index):</b> estimated cognitive performance, 100 at 600 ppm CO₂ or lower, about {bpi_step} points lost per 100 ppm.",
+            "<b>Building Health:</b> 0–100, higher is healthier. Weights: TVOC 30%, PM2.5 30%, flu 20%, sickness 20%.",
+            f"<b>SBS (Sick Building Syndrome) risk:</b> 0–100, higher is worse. Bands: Low below {th['sbs_moderate']}, "
+            f"Moderate to {th['sbs_high']}, High to {th['sbs_severe']}, Severe above.",
+            "<b>Dust risk:</b> Low, Medium or Severe, from dust, PM10, visibility and gusts.",
+        ], "Check what a number means before acting on it."),
+        card(("Display", "Theme & links"), "Dark by default, light on request.", [
+            "Switch themes with the sun and moon buttons, top right.",
+            "<code>?view=zones</code> or <code>?view=docs</code> opens that tab directly. <code>?theme=light</code> opens light mode.",
+            "Floor plan width and zoom are remembered in your browser.",
+        ], "Share a link that opens a colleague on the right tab and theme.", wide=True),
+    ]
+    st.html(f'<div class="ace-doc-steps">{steps_html}</div><div class="ace-doc-grid">{"".join(cards)}</div>')
+
+
 def render_footer() -> None:
     st.html(
         '<div class="ace-footer"><span>Medad Technology · ACE Analytics Control Center</span>'
@@ -3903,7 +4025,7 @@ _log = [e for e in _v if isinstance(e, dict) and e.get("severity") in SEVERITY_T
 _log_ok = _log_ok and len(_log) == len(_v)
 st.session_state["action_log"] = _log
 # Per-view NEW-badge boundary: the action_log length each view showed at the end of its last render.
-_LOG_VIEWS = (NAV_OVERVIEW, NAV_ZONES)
+_LOG_VIEWS = (NAV_OVERVIEW, NAV_ZONES, NAV_DOCS)
 st.session_state["log_seen"] = sanitize_log_seen(st.session_state.get("log_seen", 0) if _log_ok else None,
                                                  len(_log), _LOG_VIEWS)
 
@@ -4233,7 +4355,9 @@ st.session_state["_theme_reran"] = theme_choice not in THEME_PALETTES and not _t
 if st.session_state["_theme_reran"]:
     st.rerun()
 
-if view == NAV_ZONES:
+if view == NAV_DOCS:
+    render_documentation()
+elif view == NAV_ZONES:
     n_alarm = sum(1 for m in zone_metrics.values() if m["band"] in ("High", "Severe"))
     section_header(
         "Layer 1 · Sensing — 13 independently monitored zones",
