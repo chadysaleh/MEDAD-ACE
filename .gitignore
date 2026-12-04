@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 .vscode/
 Screenshot*.png
+people_layer/dev/
