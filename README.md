@@ -3,6 +3,8 @@
 Air · Capacity · Efficiency: a facility-intelligence dashboard proof of concept for **Medad Technology**.
 It turns simulated sensor telemetry (CO₂, TVOC, PM2.5, occupancy) and live outdoor dust conditions into building-health scores, automation rules and room-level insight across a 13-zone floor plan.
 
+**Live demo: https://medad-ace.streamlit.app/**
+
 ![Building overview](docs/screenshots/overview-dark.png)
 
 ## Features
